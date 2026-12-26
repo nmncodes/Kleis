@@ -1,57 +1,107 @@
-/**
- * Thin DOM helpers — no framework.
- */
-
-const $ = (sel) => document.querySelector(sel);
-
-/** Show one view, hide all others. */
+/* ── View switching ───────────────────────────────────────── */
 export function showView(id) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  const target = $(`#${id}`);
-  if (target) target.classList.add('active');
+  const el = document.getElementById(id);
+  if (el) el.classList.add('active');
 }
 
-/** Update the progress bar + stat labels. */
-export function updateProgress(pct, speedBps, etaSec) {
-  $('#progress-fill').style.width = `${pct.toFixed(1)}%`;
-  $('#progress-pct').textContent = `${pct.toFixed(1)}%`;
-  $('#progress-speed').textContent = formatSpeed(speedBps);
-  $('#progress-eta').textContent = etaSec > 0 ? `~${formatTime(etaSec)} left` : '—';
+/* ── Progress ─────────────────────────────────────────────── */
+export function updateProgress(pct) {
+  const bar = document.getElementById('progress-bar');
+  const txt = document.getElementById('progress-text');
+  if (bar) bar.style.width = `${pct}%`;
+  if (txt) txt.textContent = `${pct}%`;
 }
 
-/** Set file name + size on the transfer view. */
-export function setTransferInfo(name, sizeBytes) {
-  $('#transfer-name').textContent = name;
-  $('#transfer-size').textContent = formatSize(sizeBytes);
-}
-
-/** Reset progress bar to 0. */
 export function resetProgress() {
-  $('#progress-fill').style.width = '0%';
-  $('#progress-pct').textContent = '0%';
-  $('#progress-speed').textContent = '—';
-  $('#progress-eta').textContent = '—';
+  updateProgress(0);
+  setTransferInfo('');
+  setSpeedInfo('');
+  hideFileList();
 }
 
-// ── Formatters ─────────────────────────────────────────────────
+/* ── Transfer info labels ─────────────────────────────────── */
+export function setTransferInfo(html) {
+  const el = document.getElementById('transfer-info');
+  if (el) el.innerHTML = html;
+}
 
+export function setSpeedInfo(text) {
+  const el = document.getElementById('speed-info');
+  if (el) el.textContent = text;
+}
+
+export function setStatusText(text) {
+  const el = document.getElementById('status-text');
+  if (el) el.textContent = text;
+}
+
+/* ── Multi-file list ──────────────────────────────────────── */
+export function showFileList(files) {
+  const container = document.getElementById('file-list');
+  if (!container) return;
+
+  container.innerHTML = '';
+  container.style.display = 'block';
+
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    row.id = `file-row-${i}`;
+    row.innerHTML = `
+      <span class="file-name">${escapeHtml(f.name)}</span>
+      <span class="file-size">${formatSize(f.size)}</span>
+      <span class="file-status" id="file-status-${i}">queued</span>
+    `;
+    container.appendChild(row);
+  }
+}
+
+export function updateFileStatus(index, status) {
+  const el = document.getElementById(`file-status-${index}`);
+  if (el) {
+    el.textContent = status;
+    el.className = `file-status ${status}`;
+  }
+}
+
+export function hideFileList() {
+  const container = document.getElementById('file-list');
+  if (container) {
+    container.innerHTML = '';
+    container.style.display = 'none';
+  }
+}
+
+/* ── Encryption badge ─────────────────────────────────────── */
+export function showEncryptionBadge(on) {
+  const el = document.getElementById('encryption-badge');
+  if (el) el.style.display = on ? 'inline-block' : 'none';
+}
+
+/* ── Formatters ───────────────────────────────────────────── */
 export function formatSize(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(1024));
+  return (bytes / 1024 ** i).toFixed(i > 0 ? 1 : 0) + ' ' + units[i];
 }
 
-function formatSpeed(bps) {
-  if (bps <= 0) return '—';
-  if (bps < 1024) return `${bps.toFixed(0)} B/s`;
-  if (bps < 1024 ** 2) return `${(bps / 1024).toFixed(0)} KB/s`;
-  return `${(bps / 1024 ** 2).toFixed(1)} MB/s`;
+export function formatSpeed(bps) {
+  return formatSize(bps) + '/s';
 }
 
-function formatTime(sec) {
-  if (sec < 60) return `${Math.ceil(sec)}s`;
-  const m = Math.floor(sec / 60);
-  const s = Math.ceil(sec % 60);
-  return `${m}m ${s}s`;
+export function formatDuration(ms) {
+  if (ms < 1000) return `${ms}ms`;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m ${s % 60}s`;
+}
+
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
 }

@@ -1,58 +1,55 @@
 import 'dotenv/config';
 import express from 'express';
 import { createServer } from 'http';
+import rateLimit from 'express-rate-limit';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import rateLimit from 'express-rate-limit';
-import { initDB } from './src/db.js';
-import { createSignaling } from './src/signaling.js';
-import { createStatsRouter } from './src/stats.js';
+
+import { initDb } from './src/db.js';
 import { RoomManager } from './src/rooms.js';
+import { createSignaling } from './src/signaling.js';
+import { statsRouter, adminRouter } from './src/stats.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
-const ROOM_TTL = parseInt(process.env.ROOM_TTL_MS || '600000', 10);
-
-// ── Express ────────────────────────────────────────────────────────
 const app = express();
-app.use(express.json());
+const server = createServer(app);
 
-// Rate limiter — applies to API routes
-const limiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10),
-  max: parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many requests, slow down' },
+/* ── Database ─────────────────────────────────────────────── */
+const db = initDb();
+
+/* ── Room manager ─────────────────────────────────────────── */
+const rooms = new RoomManager({
+  ttlMs:         Number(process.env.ROOM_TTL_MS)        || 600_000,
+  maxPerIp:      Number(process.env.MAX_ROOMS_PER_IP)   || 10,
+  resumeGraceMs: Number(process.env.RESUME_GRACE_MS)    || 60_000,
 });
-app.use('/api', limiter);
 
-// Serve static frontend
+/* ── Rate limiter ─────────────────────────────────────────── */
+app.use('/api', rateLimit({
+  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,
+  max:      Number(process.env.RATE_LIMIT_MAX)        || 100,
+  standardHeaders: true,
+  legacyHeaders:   false,
+}));
+
+/* ── Static files ─────────────────────────────────────────── */
 app.use(express.static(join(__dirname, 'public')));
 
-// ── Database ───────────────────────────────────────────────────────
-const db = initDB(join(__dirname, 'data', 'deskdrop.db'));
-
-// ── Room manager ───────────────────────────────────────────────────
-const rooms = new RoomManager({
-  ttlMs: ROOM_TTL,
-  maxPerIp: parseInt(process.env.MAX_ROOMS_PER_IP || '10', 10),
+/* ── Admin page ───────────────────────────────────────────── */
+app.get('/admin', (_req, res) => {
+  res.sendFile(join(__dirname, 'public', 'admin.html'));
 });
 
-// ── Stats API ──────────────────────────────────────────────────────
-app.use('/api', createStatsRouter(db, rooms));
+/* ── API routes ───────────────────────────────────────────── */
+app.use('/api', statsRouter(db, rooms));
+app.use('/api/admin', adminRouter(db, rooms));
 
-// SPA fallback
-app.get('*', (_req, res) => {
-  res.sendFile(join(__dirname, 'public', 'index.html'));
-});
-
-// ── HTTP + WebSocket ───────────────────────────────────────────────
-const server = createServer(app);
+/* ── WebSocket signaling ──────────────────────────────────── */
 createSignaling(server, rooms, db);
 
+/* ── Start ────────────────────────────────────────────────── */
+const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`\n  DeskDrop running → http://localhost:${PORT}\n`);
+  console.log(`Synapse running on http://localhost:${PORT}`);
 });

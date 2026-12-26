@@ -1,8 +1,7 @@
 /**
- * Minimal QR code generator — draws the room code as a QR on a <canvas>.
+ * Minimal QR code generator.
  * Uses the external qrcode-generator library loaded from CDN.
- *
- * We lazy-load the library so it doesn't block initial render.
+ * Lazy-loads so it doesn't block initial render.
  */
 
 let qrLib = null;
@@ -19,9 +18,7 @@ async function loadQRLib() {
 }
 
 /**
- * Draw a QR code onto the given canvas.
- * @param {HTMLCanvasElement} canvas
- * @param {string} text
+ * Draw a QR code onto a <canvas>.
  */
 export async function drawQR(canvas, text) {
   try {
@@ -48,7 +45,20 @@ export async function drawQR(canvas, text) {
       }
     }
   } catch {
-    // QR is a nice-to-have, not critical
     canvas.style.display = 'none';
   }
+}
+
+/**
+ * Generate a QR code inside a container element (div).
+ * Creates a canvas inside it.
+ */
+export async function generateQR(text, container) {
+  container.innerHTML = '';
+  const canvas = document.createElement('canvas');
+  canvas.width = 160;
+  canvas.height = 160;
+  canvas.style.imageRendering = 'pixelated';
+  container.appendChild(canvas);
+  await drawQR(canvas, text);
 }

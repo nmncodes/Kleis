@@ -3,108 +3,125 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>deskdrop</title>
-  <link rel="stylesheet" href="/css/style.css">
+  <title>Synapse</title>
+  <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-  <div class="container">
-    <header>
-      <h1>desk<span>drop</span></h1>
-      <p class="tagline">p2p file transfer · no upload · no signup</p>
-    </header>
 
-    <!-- Pick mode -->
-    <section id="view-pick" class="view active">
-      <div class="pick-row">
-        <button class="pick-btn" id="btn-send">
-          <span class="arrow">&#8593;</span>
-          send
-        </button>
-        <button class="pick-btn" id="btn-receive">
-          <span class="arrow">&#8595;</span>
-          receive
-        </button>
+  <header>
+    <h1>Synapse</h1>
+    <p class="tagline">encrypted peer-to-peer file transfer</p>
+  </header>
+
+  <main>
+
+    <!-- ── Pick role ──────────────────────────────────────── -->
+    <section id="pick" class="view active">
+      <div class="card">
+        <h2>Send files</h2>
+        <p>Create a room and share the code</p>
+        <div class="field-group">
+          <label for="create-password">Password (optional)</label>
+          <input type="password" id="create-password" placeholder="leave blank for open room" autocomplete="off">
+        </div>
+        <button id="btn-send" class="btn">Create room</button>
+      </div>
+      <div class="divider">or</div>
+      <div class="card">
+        <h2>Receive files</h2>
+        <p>Enter the room code</p>
+        <div class="field-group">
+          <label for="join-code">Room code</label>
+          <input type="text" id="join-code" maxlength="6" placeholder="ABC123" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field-group">
+          <label for="join-password">Password (if required)</label>
+          <input type="password" id="join-password" placeholder="room password" autocomplete="off">
+        </div>
+        <p id="join-error" class="error-text" style="display:none"></p>
+        <button id="btn-join" class="btn">Join room</button>
       </div>
     </section>
 
-    <!-- Sender: waiting -->
-    <section id="view-send-wait" class="view">
-      <div class="code-display">
-        <p class="hint">share this code</p>
-        <div class="room-code" id="room-code">------</div>
-        <canvas id="qr-canvas" width="120" height="120"></canvas>
-        <p class="hint">waiting for peer…</p>
-      </div>
-      <button class="btn-back" id="btn-cancel-send">cancel</button>
-    </section>
-
-    <!-- Sender: pick file -->
-    <section id="view-send-file" class="view">
-      <p class="status ok">peer connected</p>
-      <div class="drop-zone" id="drop-zone">
-        <p>drop a file here</p>
-        <p>—</p>
-        <input type="file" id="file-input" hidden>
-        <button class="btn" id="btn-pick-file">browse</button>
+    <!-- ── Sender: waiting for peer ───────────────────────── -->
+    <section id="send-wait" class="view">
+      <div class="card center">
+        <h2>Waiting for receiver</h2>
+        <div class="code-display">
+          <span id="room-code">------</span>
+          <span id="password-badge" class="badge" style="display:none">🔒</span>
+        </div>
+        <p class="sub">Share this code or link:</p>
+        <p class="mono-link" id="room-link">---</p>
+        <div id="qr" class="qr-box"></div>
       </div>
     </section>
 
-    <!-- Receiver: enter code -->
-    <section id="view-receive" class="view">
-      <div class="code-entry">
-        <p class="hint">enter room code</p>
-        <input type="text" id="code-input" maxlength="6" placeholder="------" autocomplete="off" spellcheck="false">
-        <br><br>
-        <button class="btn" id="btn-join">connect</button>
-      </div>
-      <button class="btn-back" id="btn-cancel-receive">back</button>
-    </section>
-
-    <!-- Receiver: waiting for file -->
-    <section id="view-receive-wait" class="view">
-      <p class="status ok">connected to <span id="joined-code"></span></p>
-      <p class="hint">waiting for file…</p>
-    </section>
-
-    <!-- Transfer -->
-    <section id="view-transfer" class="view">
-      <div class="transfer-info">
-        <p class="file-name" id="transfer-name">—</p>
-        <p class="file-size" id="transfer-size">—</p>
-      </div>
-      <div class="progress-track">
-        <div class="progress-fill" id="progress-fill"></div>
-      </div>
-      <div class="progress-stats">
-        <span id="progress-pct">0%</span>
-        <span id="progress-speed">—</span>
-        <span id="progress-eta">—</span>
+    <!-- ── Sender: pick file ──────────────────────────────── -->
+    <section id="send-file" class="view">
+      <div class="card center">
+        <h2>Peer connected</h2>
+        <p>Select files or a folder to send</p>
+        <input type="file" id="file-input" multiple hidden>
+        <input type="file" id="folder-input" webkitdirectory hidden>
+        <div class="btn-row">
+          <button id="btn-pick-file" class="btn">Pick files</button>
+          <button id="btn-folder" class="btn btn-alt">Pick folder</button>
+        </div>
+        <span id="encryption-badge" class="badge" style="display:none">AES-256</span>
       </div>
     </section>
 
-    <!-- Done -->
-    <section id="view-done" class="view">
-      <div class="result">
-        <span class="icon ok">✓</span>
-        <p id="done-message">done</p>
-        <button class="btn" id="btn-again">again</button>
+    <!-- ── Receiver: waiting for files ────────────────────── -->
+    <section id="receive-wait" class="view">
+      <div class="card center">
+        <h2>Connected</h2>
+        <p id="status-text">Waiting for sender to pick files…</p>
+        <div class="spinner"></div>
       </div>
     </section>
 
-    <!-- Error -->
-    <section id="view-error" class="view">
-      <div class="result">
-        <span class="icon err">✕</span>
-        <p id="error-message">failed</p>
-        <button class="btn" id="btn-retry">retry</button>
+    <!-- ── Transfer progress ──────────────────────────────── -->
+    <section id="transfer" class="view">
+      <div class="card center">
+        <h2>Transferring</h2>
+        <span id="encryption-badge" class="badge" style="display:none">AES-256</span>
+        <p id="transfer-info"></p>
+        <div id="file-list" class="file-list" style="display:none"></div>
+        <div class="progress-track">
+          <div class="progress-bar" id="progress-bar"></div>
+        </div>
+        <p class="progress-label">
+          <span id="progress-text">0%</span>
+          <span id="speed-info"></span>
+        </p>
       </div>
     </section>
 
-    <footer>
-      <a href="/api/stats" target="_blank">stats</a>
-    </footer>
-  </div>
+    <!-- ── Done ───────────────────────────────────────────── -->
+    <section id="done" class="view">
+      <div class="card center">
+        <h2>Done</h2>
+        <p id="done-message"></p>
+        <button id="btn-new" class="btn">New transfer</button>
+      </div>
+    </section>
 
-  <script type="module" src="/js/app.js"></script>
+    <!-- ── Error ──────────────────────────────────────────── -->
+    <section id="error" class="view">
+      <div class="card center">
+        <h2>Error</h2>
+        <p id="error-message"></p>
+        <button class="btn" onclick="location.reload()">Retry</button>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <a href="/admin">admin</a>
+  </footer>
+
+  <script type="module" src="js/app.js"></script>
 </body>
 </html>

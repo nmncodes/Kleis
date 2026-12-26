@@ -1,5 +1,5 @@
 {
-  "name": "deskdrop",
+  "name": "Synapse",
   "version": "1.0.0",
   "description": "Browser-to-browser file transfer via WebRTC — no server storage",
   "type": "module",

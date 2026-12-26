@@ -6,20 +6,22 @@ import { WebSocketServer } from 'ws';
  * Protocol (all messages are JSON):
  *
  *   Client → Server:
- *     { type: "create" }                        → create a room
- *     { type: "join", code: "ABC123" }           → join an existing room
- *     { type: "offer", sdp: ... }                → forward SDP offer to peer
- *     { type: "answer", sdp: ... }               → forward SDP answer to peer
- *     { type: "ice-candidate", candidate: ... }  → forward ICE candidate to peer
- *     { type: "transfer-start", fileName, fileSize, chunkSize }
- *     { type: "transfer-complete", chunks, durationMs, speedBps }
+ *     { type: "create", password? }                → create a room (optionally password-protected)
+ *     { type: "join", code, password? }             → join an existing room
+ *     { type: "offer", sdp }                        → forward SDP offer to peer
+ *     { type: "answer", sdp }                       → forward SDP answer to peer
+ *     { type: "ice-candidate", candidate }           → forward ICE candidate to peer
+ *     { type: "transfer-start", fileName, fileSize, fileCount }
+ *     { type: "transfer-complete", chunks, durationMs, speedBps, fileCount, totalBytes }
  *     { type: "transfer-failed", reason }
+ *     { type: "resume", code }                      → reconnect to existing room for resume
  *
  *   Server → Client:
- *     { type: "room-created", code: "ABC123" }
- *     { type: "room-joined", code: "ABC123" }
- *     { type: "peer-joined" }                    → sent to sender when receiver joins
- *     { type: "peer-left" }
+ *     { type: "room-created", code, hasPassword }
+ *     { type: "room-joined", code, resuming }
+ *     { type: "peer-joined" }
+ *     { type: "peer-left", resumable }
+ *     { type: "peer-resumed" }
  *     { type: "offer", sdp }
  *     { type: "answer", sdp }
  *     { type: "ice-candidate", candidate }
@@ -30,13 +32,14 @@ export function createSignaling(httpServer, rooms, db) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
   const insertTransfer = db.prepare(`
-    INSERT INTO transfers (room_code, file_name, file_size, sender_ip, receiver_ip, status)
-    VALUES (?, ?, ?, ?, ?, 'started')
+    INSERT INTO transfers (room_code, file_name, file_size, file_count, sender_ip, receiver_ip, status)
+    VALUES (?, ?, ?, ?, ?, ?, 'started')
   `);
 
   const completeTransfer = db.prepare(`
     UPDATE transfers
-    SET chunks_sent = ?, duration_ms = ?, speed_bps = ?, status = 'completed'
+    SET chunks_sent = ?, duration_ms = ?, speed_bps = ?, status = 'completed',
+        file_count = COALESCE(?, file_count), total_bytes = COALESCE(?, total_bytes)
     WHERE id = ?
   `);
 
@@ -50,7 +53,7 @@ export function createSignaling(httpServer, rooms, db) {
              || 'unknown';
 
     let myRoom = null;
-    let myRole = null; // 'sender' | 'receiver'
+    let myRole = null;
 
     ws.on('message', (raw) => {
       let msg;
@@ -61,14 +64,14 @@ export function createSignaling(httpServer, rooms, db) {
         // ── Create room ──────────────────────────────────────────
         case 'create': {
           if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
-          const result = rooms.create(ip);
+          const result = rooms.create(ip, msg.password || null);
           if (result.error) return send(ws, { type: 'error', message: result.error });
 
           myRoom = result.code;
           myRole = 'sender';
           const room = rooms.get(myRoom);
           room.sender = ws;
-          send(ws, { type: 'room-created', code: myRoom });
+          send(ws, { type: 'room-created', code: myRoom, hasPassword: !!msg.password });
           break;
         }
 
@@ -76,18 +79,49 @@ export function createSignaling(httpServer, rooms, db) {
         case 'join': {
           if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
           const code = (msg.code || '').toUpperCase().trim();
-          const room = rooms.get(code);
-          if (!room)          return send(ws, { type: 'error', message: 'Room not found' });
-          if (room.receiver)  return send(ws, { type: 'error', message: 'Room is full' });
+          const result = rooms.join(code, msg.password || null);
+          if (result.error) return send(ws, { type: 'error', message: result.error });
 
+          const room = result.room;
           myRoom = code;
           myRole = 'receiver';
           room.receiver = ws;
-          send(ws, { type: 'room-joined', code });
+          room.resuming = false;
+          send(ws, { type: 'room-joined', code, resuming: false });
 
-          // Tell sender the receiver arrived
           if (room.sender?.readyState === 1) {
             send(room.sender, { type: 'peer-joined' });
+          }
+          break;
+        }
+
+        // ── Resume — reconnect to existing room ──────────────────
+        case 'resume': {
+          if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
+          const code = (msg.code || '').toUpperCase().trim();
+          const room = rooms.get(code);
+          if (!room) return send(ws, { type: 'error', message: 'Room not found or expired' });
+          if (!room.resuming) return send(ws, { type: 'error', message: 'Room is not in resume state' });
+
+          // Figure out which role is missing
+          if (!room.sender) {
+            myRole = 'sender';
+            room.sender = ws;
+          } else if (!room.receiver) {
+            myRole = 'receiver';
+            room.receiver = ws;
+          } else {
+            return send(ws, { type: 'error', message: 'Room is full' });
+          }
+
+          myRoom = code;
+          room.resuming = false;
+          send(ws, { type: 'room-joined', code, resuming: true });
+
+          // Notify the other peer
+          const peer = myRole === 'sender' ? room.receiver : room.sender;
+          if (peer?.readyState === 1) {
+            send(peer, { type: 'peer-resumed' });
           }
           break;
         }
@@ -100,9 +134,7 @@ export function createSignaling(httpServer, rooms, db) {
           if (!room) return send(ws, { type: 'error', message: 'Not in a room' });
 
           const peer = myRole === 'sender' ? room.receiver : room.sender;
-          if (peer?.readyState === 1) {
-            send(peer, msg); // Forward as-is
-          }
+          if (peer?.readyState === 1) send(peer, msg);
           break;
         }
 
@@ -113,8 +145,9 @@ export function createSignaling(httpServer, rooms, db) {
           try {
             const info = insertTransfer.run(
               myRoom,
-              msg.fileName || 'unknown',
+              msg.fileName || 'batch',
               msg.fileSize || 0,
+              msg.fileCount || 1,
               ip,
               myRole === 'sender' ? null : ip
             );
@@ -128,9 +161,11 @@ export function createSignaling(httpServer, rooms, db) {
           if (!room?.transferId) return;
           try {
             completeTransfer.run(
-              msg.chunks  || 0,
+              msg.chunks || 0,
               msg.durationMs || 0,
-              msg.speedBps   || 0,
+              msg.speedBps || 0,
+              msg.fileCount || null,
+              msg.totalBytes || null,
               room.transferId
             );
           } catch { /* log silently */ }
@@ -156,23 +191,18 @@ export function createSignaling(httpServer, rooms, db) {
       const room = rooms.get(myRoom);
       if (!room) return;
 
-      // Tell peer
       const peer = myRole === 'sender' ? room.receiver : room.sender;
+
+      // Use resume-aware disconnect
+      rooms.peerDisconnected(myRoom, myRole);
+
+      // Tell remaining peer (with resumable flag)
       if (peer?.readyState === 1) {
-        send(peer, { type: 'peer-left' });
-      }
-
-      // Clean up
-      if (myRole === 'sender') room.sender = null;
-      else                     room.receiver = null;
-
-      // If both gone, destroy room
-      if (!room.sender && !room.receiver) {
-        rooms.destroy(myRoom);
+        send(peer, { type: 'peer-left', resumable: true });
       }
     });
 
-    ws.on('error', () => {}); // Prevent crash on broken pipe
+    ws.on('error', () => {});
   });
 
   return wss;

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Synapse — Admin</title>
+  <link rel="stylesheet" href="css/style.css">
+  <style>
+    .admin-wrap { width: 100%; max-width: 640px; }
+    .admin-wrap h2 { margin-bottom: 1rem; }
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.6rem; margin-bottom: 1.5rem; }
+    .stat-box { border: 1px solid var(--border); padding: 0.8rem; }
+    .stat-box .value { font-size: 1.4rem; color: var(--accent); }
+    .stat-box .label { font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 0.2rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.7rem; margin-bottom: 1.5rem; }
+    th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--text-dim); text-transform: uppercase; font-size: 0.6rem; letter-spacing: 0.05em; }
+    td { color: var(--text); }
+    .status-completed { color: #6b6; }
+    .status-failed { color: #e55; }
+    .status-started { color: #eb5; }
+    .btn-sm { font-size: 0.65rem; padding: 0.2rem 0.5rem; }
+    #auth-form { margin-bottom: 1.5rem; }
+    #auth-form input { width: 260px; margin-right: 0.4rem; }
+    .back-link { font-size: 0.7rem; color: var(--text-dim); text-decoration: none; margin-bottom: 1rem; display: inline-block; }
+    .back-link:hover { color: var(--text); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Synapse</h1>
+    <p class="tagline">admin dashboard</p>
+  </header>
+
+  <div class="admin-wrap">
+    <a href="/" class="back-link">← back to transfers</a>
+
+    <div id="auth-form" class="card">
+      <h2>authenticate</h2>
+      <input type="password" id="admin-key" placeholder="admin key" autocomplete="off">
+      <button class="btn" onclick="authenticate()">enter</button>
+      <p id="auth-error" class="error-text" style="display:none; margin-top:0.5rem;"></p>
+    </div>
+
+    <div id="dashboard" style="display:none;">
+      <div id="stats" class="stat-grid"></div>
+
+      <div class="card">
+        <h2>active rooms</h2>
+        <table><thead><tr><th>code</th><th>sender</th><th>receiver</th><th>password</th><th>age</th><th></th></tr></thead>
+        <tbody id="rooms-body"></tbody></table>
+      </div>
+
+      <div class="card">
+        <h2>recent transfers</h2>
+        <table><thead><tr><th>id</th><th>file</th><th>size</th><th>status</th><th>speed</th><th>time</th></tr></thead>
+        <tbody id="transfers-body"></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let adminKey = '';
+
+    function authenticate() {
+      adminKey = document.getElementById('admin-key').value;
+      fetch('/api/admin/overview', { headers: { 'x-admin-key': adminKey } })
+        .then(r => {
+          if (!r.ok) throw new Error('Invalid key');
+          return r.json();
+        })
+        .then(() => {
+          document.getElementById('auth-form').style.display = 'none';
+          document.getElementById('dashboard').style.display = 'block';
+          loadAll();
+          setInterval(loadAll, 5000);
+        })
+        .catch(e => {
+          const el = document.getElementById('auth-error');
+          el.textContent = e.message;
+          el.style.display = 'block';
+        });
+    }
+
+    function loadAll() {
+      loadOverview();
+      loadRooms();
+      loadTransfers();
+    }
+
+    function loadOverview() {
+      apiFetch('/api/admin/overview').then(d => {
+        if (!d) return;
+        document.getElementById('stats').innerHTML = `
+          <div class="stat-box"><div class="value">${d.total_transfers}</div><div class="label">total transfers</div></div>
+          <div class="stat-box"><div class="value">${d.completed}</div><div class="label">completed</div></div>
+          <div class="stat-box"><div class="value">${d.failed}</div><div class="label">failed</div></div>
+          <div class="stat-box"><div class="value">${d.rooms?.total || 0}</div><div class="label">active rooms</div></div>
+          <div class="stat-box"><div class="value">${fmtBytes(d.total_bytes_transferred)}</div><div class="label">total transferred</div></div>
+        `;
+      });
+    }
+
+    function loadRooms() {
+      apiFetch('/api/admin/rooms').then(list => {
+        if (!list) return;
+        const body = document.getElementById('rooms-body');
+        if (!list.length) { body.innerHTML = '<tr><td colspan="6" style="color:var(--text-dim)">no active rooms</td></tr>'; return; }
+        body.innerHTML = list.map(r => `<tr>
+          <td>${r.code}</td>
+          <td>${r.hasSender ? '●' : '○'}</td>
+          <td>${r.hasReceiver ? '●' : '○'}</td>
+          <td>${r.hasPassword ? '🔒' : '—'}</td>
+          <td>${ago(r.createdAt)}</td>
+          <td><button class="btn btn-sm btn-alt" onclick="killRoom('${r.code}')">close</button></td>
+        </tr>`).join('');
+      });
+    }
+
+    function loadTransfers() {
+      apiFetch('/api/admin/transfers?limit=20').then(list => {
+        if (!list) return;
+        const body = document.getElementById('transfers-body');
+        if (!list.length) { body.innerHTML = '<tr><td colspan="6" style="color:var(--text-dim)">no transfers yet</td></tr>'; return; }
+        body.innerHTML = list.map(t => `<tr>
+          <td>${t.id}</td>
+          <td style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.file_name}</td>
+          <td>${fmtBytes(t.total_bytes || t.file_size)}</td>
+          <td class="status-${t.status}">${t.status}</td>
+          <td>${t.speed_bps ? fmtBytes(t.speed_bps) + '/s' : '—'}</td>
+          <td>${t.duration_ms ? (t.duration_ms / 1000).toFixed(1) + 's' : '—'}</td>
+        </tr>`).join('');
+      });
+    }
+
+    function killRoom(code) {
+      fetch(`/api/admin/rooms/${code}`, { method: 'DELETE', headers: { 'x-admin-key': adminKey } })
+        .then(() => loadRooms());
+    }
+
+    function apiFetch(url) {
+      return fetch(url, { headers: { 'x-admin-key': adminKey } })
+        .then(r => r.ok ? r.json() : null)
+        .catch(() => null);
+    }
+
+    function fmtBytes(b) {
+      if (!b) return '0';
+      const u = ['B','KB','MB','GB','TB'];
+      const i = Math.floor(Math.log(b) / Math.log(1024));
+      return (b / 1024**i).toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
+    }
+
+    function ago(ts) {
+      const s = Math.floor((Date.now() - ts) / 1000);
+      if (s < 60) return s + 's';
+      if (s < 3600) return Math.floor(s/60) + 'm';
+      return Math.floor(s/3600) + 'h';
+    }
+  </script>
+</body>
+</html>

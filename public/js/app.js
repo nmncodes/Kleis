@@ -1,242 +1,325 @@
-/**
- * DeskDrop — main application.
- * Wires signaling, WebRTC, file transfer, and UI together.
- */
-
 import { RTCConnection } from './rtc.js';
-import { sendFile, receiveFile } from './transfer.js';
-import { showView, updateProgress, setTransferInfo, resetProgress, formatSize } from './ui.js';
-import { drawQR } from './qr.js';
+import { sendFiles, receiveFiles } from './transfer.js';
+import { generateKey, exportKey, importKey } from './crypto.js';
+import { generateQR } from './qr.js';
+import {
+  showView, updateProgress, resetProgress,
+  setTransferInfo, setSpeedInfo, setStatusText,
+  showFileList, updateFileStatus, hideFileList,
+  showEncryptionBadge, formatSize, formatSpeed, formatDuration,
+} from './ui.js';
 
-// ── State ──────────────────────────────────────────────────────
+/* ── State ────────────────────────────────────────────────── */
 let ws = null;
 let rtc = null;
-let role = null;        // 'sender' | 'receiver'
 let roomCode = null;
-let dataChannel = null;
+let role = null;          // 'sender' | 'receiver'
+let selectedFiles = null; // FileList
+let encryptionKey = null; // CryptoKey (sender generates, receiver imports)
+let transferStart = 0;
+let totalBytes = 0;
 
-// ── Signaling wrapper ──────────────────────────────────────────
-function createSignaler() {
+/* ── WebSocket ────────────────────────────────────────────── */
+function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const socket = new WebSocket(`${proto}://${location.host}/ws`);
-  const handlers = {};
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
 
-  socket.onmessage = (e) => {
-    let msg;
-    try { msg = JSON.parse(e.data); } catch { return; }
-    const fn = handlers[msg.type];
-    if (fn) fn(msg);
+  ws.onopen = () => console.log('[ws] connected');
+  ws.onclose = () => {
+    console.log('[ws] disconnected');
+    // If we have a room, attempt resume after 2s
+    if (roomCode && role) {
+      setStatusText('Connection lost — reconnecting…');
+      setTimeout(() => reconnect(), 2000);
+    }
   };
-
-  socket.onerror = () => showError('WebSocket connection failed');
-  socket.onclose = () => {};
-
-  return {
-    send: (msg) => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
-    },
-    on: (type, cb) => { handlers[type] = cb; },
-    close: () => socket.close(),
-    ready: () => new Promise((res, rej) => {
-      if (socket.readyState === WebSocket.OPEN) return res();
-      socket.onopen = res;
-      socket.onerror = rej;
-    }),
-  };
+  ws.onerror = (e) => console.error('[ws] error', e);
+  ws.onmessage = (e) => handleSignal(JSON.parse(e.data));
 }
 
-// ── View: pick mode ────────────────────────────────────────────
-document.getElementById('btn-send').onclick = startSend;
-document.getElementById('btn-receive').onclick = startReceive;
-
-document.getElementById('btn-cancel-send').onclick = reset;
-document.getElementById('btn-cancel-receive').onclick = reset;
-document.getElementById('btn-again').onclick = reset;
-document.getElementById('btn-retry').onclick = reset;
-
-// ── SEND flow ──────────────────────────────────────────────────
-async function startSend() {
-  role = 'sender';
-  ws = createSignaler();
-  await ws.ready();
-
-  ws.on('room-created', (msg) => {
-    roomCode = msg.code;
-    document.getElementById('room-code').textContent = roomCode;
-    showView('view-send-wait');
-
-    // Draw QR code for the room URL
-    const url = `${location.origin}?join=${roomCode}`;
-    drawQR(document.getElementById('qr-canvas'), url);
-  });
-
-  ws.on('peer-joined', () => {
-    // Peer arrived → set up WebRTC and show file picker
-    rtc = new RTCConnection(
-      ws,
-      true,     // isSender
-      (ch) => { dataChannel = ch; },
-      () => showError('Peer disconnected'),
-    );
-    rtc.initiateOffer();
-    showView('view-send-file');
-  });
-
-  ws.on('peer-left', () => showError('Peer disconnected'));
-  ws.on('room-expired', () => showError('Room expired'));
-  ws.on('error', (msg) => showError(msg.message));
-
-  ws.send({ type: 'create' });
+function reconnect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => {
+    console.log('[ws] reconnected, sending resume');
+    wsSend({ type: 'resume', code: roomCode });
+  };
+  ws.onclose = () => {
+    console.log('[ws] reconnect failed');
+    setStatusText('Reconnect failed');
+    showView('error');
+    document.getElementById('error-message').textContent =
+      'Lost connection and could not resume. Please start a new transfer.';
+  };
+  ws.onerror = () => {};
+  ws.onmessage = (e) => handleSignal(JSON.parse(e.data));
 }
 
-// ── File picker + drag-and-drop ────────────────────────────────
-const dropZone = document.getElementById('drop-zone');
-const fileInput = document.getElementById('file-input');
+function wsSend(data) {
+  if (ws?.readyState === 1) ws.send(JSON.stringify(data));
+}
 
-document.getElementById('btn-pick-file').onclick = () => fileInput.click();
+/* ── Signal handler ───────────────────────────────────────── */
+async function handleSignal(msg) {
+  switch (msg.type) {
 
-fileInput.onchange = () => {
-  if (fileInput.files[0]) handleFile(fileInput.files[0]);
-};
-
-dropZone.ondragover = (e) => { e.preventDefault(); dropZone.classList.add('over'); };
-dropZone.ondragleave = () => dropZone.classList.remove('over');
-dropZone.ondrop = (e) => {
-  e.preventDefault();
-  dropZone.classList.remove('over');
-  if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
-};
-
-function handleFile(file) {
-  if (!dataChannel || dataChannel.readyState !== 'open') {
-    // Channel not ready yet — wait for it
-    const wait = setInterval(() => {
-      if (dataChannel?.readyState === 'open') {
-        clearInterval(wait);
-        doSend(file);
+    case 'room-created':
+      roomCode = msg.code;
+      document.getElementById('room-code').textContent = msg.code;
+      document.getElementById('room-link').textContent =
+        `${location.origin}#${msg.code}`;
+      generateQR(`${location.origin}#${msg.code}`, document.getElementById('qr'));
+      if (msg.hasPassword) {
+        document.getElementById('password-badge').style.display = 'inline-block';
       }
-    }, 100);
-    setTimeout(() => clearInterval(wait), 10_000); // give up after 10s
-    return;
+      showView('send-wait');
+      break;
+
+    case 'room-joined':
+      roomCode = msg.code;
+      if (msg.resuming) {
+        setStatusText('Resumed — waiting for peer to restart…');
+      } else {
+        setStatusText('Connected — waiting for files…');
+      }
+      showView('receive-wait');
+      break;
+
+    case 'peer-joined':
+      setStatusText('Peer connected');
+      showView('send-file');
+      break;
+
+    case 'peer-left':
+      if (msg.resumable) {
+        setStatusText('Peer disconnected — waiting for reconnect…');
+      } else {
+        showView('error');
+        document.getElementById('error-message').textContent = 'Peer disconnected.';
+      }
+      break;
+
+    case 'peer-resumed':
+      setStatusText('Peer reconnected — restarting transfer…');
+      // Re-establish WebRTC
+      if (role === 'sender' && selectedFiles) {
+        await setupRTCAndSend();
+      }
+      break;
+
+    case 'room-expired':
+      showView('error');
+      document.getElementById('error-message').textContent = 'Room expired.';
+      break;
+
+    case 'offer':
+      if (!rtc) rtc = new RTCConnection();
+      rtc.onIceCandidate = (c) => wsSend({ type: 'ice-candidate', candidate: c });
+      rtc.onChannel = (ch) => handleReceiverChannel(ch);
+      await rtc.acceptOffer(msg.sdp);
+      wsSend({ type: 'answer', sdp: rtc.localDescription });
+      break;
+
+    case 'answer':
+      if (rtc) await rtc.acceptAnswer(msg.sdp);
+      break;
+
+    case 'ice-candidate':
+      if (rtc) await rtc.addIceCandidate(msg.candidate);
+      break;
+
+    case 'error':
+      console.error('[server]', msg.message);
+      // Show error for password / room not found
+      if (msg.message.includes('Password') || msg.message.includes('Wrong password')) {
+        const errEl = document.getElementById('join-error');
+        if (errEl) { errEl.textContent = msg.message; errEl.style.display = 'block'; }
+      } else if (msg.message.includes('Room not found')) {
+        const errEl = document.getElementById('join-error');
+        if (errEl) { errEl.textContent = 'Room not found'; errEl.style.display = 'block'; }
+      } else {
+        showView('error');
+        document.getElementById('error-message').textContent = msg.message;
+      }
+      break;
   }
-  doSend(file);
 }
 
-function doSend(file) {
-  setTransferInfo(file.name, file.size);
-  resetProgress();
-  showView('view-transfer');
+/* ── Sender flow ──────────────────────────────────────────── */
+async function setupRTCAndSend() {
+  rtc = new RTCConnection();
+  rtc.onIceCandidate = (c) => wsSend({ type: 'ice-candidate', candidate: c });
 
-  // Notify signaling server for logging
-  ws.send({ type: 'transfer-start', fileName: file.name, fileSize: file.size });
+  const channel = rtc.createChannel('file-transfer');
+  const offer = await rtc.createOffer();
+  wsSend({ type: 'offer', sdp: offer });
 
-  sendFile(file, dataChannel, {
-    onProgress: updateProgress,
-    onDone: (stats) => {
-      ws.send({ type: 'transfer-complete', ...stats });
-      showDone(`Sent ${file.name} (${formatSize(file.size)})`);
+  channel.onopen = async () => {
+    showView('transfer');
+    resetProgress();
+    showEncryptionBadge(true);
+
+    // Generate encryption key
+    encryptionKey = await generateKey();
+
+    // Build file info
+    const files = Array.from(selectedFiles);
+    totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    setTransferInfo(`Sending ${files.length} file${files.length > 1 ? 's' : ''} · ${formatSize(totalBytes)}`);
+    showFileList(files);
+
+    // Notify server
+    transferStart = Date.now();
+    wsSend({
+      type: 'transfer-start',
+      fileName: files.length === 1 ? files[0].name : `${files.length} files`,
+      fileSize: totalBytes,
+      fileCount: files.length,
+    });
+
+    try {
+      await sendFiles(files, channel, {
+        encryptionKey,
+        onFileStart: (idx) => updateFileStatus(idx, 'sending'),
+        onFileComplete: (idx) => updateFileStatus(idx, 'done'),
+        onProgress: (sent) => {
+          const pct = Math.round((sent / totalBytes) * 100);
+          updateProgress(pct);
+          const elapsed = Date.now() - transferStart;
+          if (elapsed > 500) setSpeedInfo(formatSpeed((sent / elapsed) * 1000));
+        },
+      });
+
+      const durationMs = Date.now() - transferStart;
+      wsSend({
+        type: 'transfer-complete',
+        chunks: 0,
+        durationMs,
+        speedBps: Math.round((totalBytes / durationMs) * 1000),
+        fileCount: files.length,
+        totalBytes,
+      });
+
+      showView('done');
+      document.getElementById('done-message').textContent =
+        `Sent ${files.length} file${files.length > 1 ? 's' : ''} (${formatSize(totalBytes)}) in ${formatDuration(durationMs)}`;
+    } catch (err) {
+      console.error('[send]', err);
+      wsSend({ type: 'transfer-failed', reason: err.message });
+      showView('error');
+      document.getElementById('error-message').textContent = `Transfer failed: ${err.message}`;
+    }
+  };
+}
+
+/* ── Receiver flow ────────────────────────────────────────── */
+function handleReceiverChannel(channel) {
+  channel.onopen = () => {
+    showView('transfer');
+    resetProgress();
+    showEncryptionBadge(true);
+    setTransferInfo('Receiving files…');
+  };
+
+  receiveFiles(channel, {
+    onKeyReceived: () => setStatusText('Encryption key received'),
+    onBatchStart: (count) => {
+      setTransferInfo(`Receiving ${count} file${count > 1 ? 's' : ''}…`);
+      transferStart = Date.now();
+    },
+    onFileMeta: (meta) => {
+      const fileList = [];
+      // We only know about files as they come
+      fileList.push({ name: meta.name, size: meta.size });
+      setTransferInfo(`Receiving: ${meta.name} (${formatSize(meta.size)})`);
+    },
+    onFileProgress: (received, fileSize) => {
+      const pct = Math.round((received / fileSize) * 100);
+      updateProgress(pct);
+      const elapsed = Date.now() - transferStart;
+      if (elapsed > 500) setSpeedInfo(formatSpeed((received / elapsed) * 1000));
+    },
+    onFileComplete: (meta) => {
+      console.log(`[recv] file complete: ${meta.name}`);
+    },
+    onBatchComplete: (fileCount, totalSize) => {
+      const durationMs = Date.now() - transferStart;
+      showView('done');
+      document.getElementById('done-message').textContent =
+        `Received ${fileCount} file${fileCount > 1 ? 's' : ''} (${formatSize(totalSize)}) in ${formatDuration(durationMs)}`;
     },
     onError: (err) => {
-      ws.send({ type: 'transfer-failed', reason: err?.message || 'unknown' });
-      showError(`Transfer failed: ${err?.message || 'unknown error'}`);
+      console.error('[recv]', err);
+      showView('error');
+      document.getElementById('error-message').textContent = `Receive failed: ${err}`;
     },
-    getChunkSize:  () => rtc.getChunkSize(),
-    isBufferFull:  () => rtc.isBufferFull(),
-    adaptChunk:    (b, ms) => rtc.adaptChunkSize(b, ms),
   });
 }
 
-// ── RECEIVE flow ───────────────────────────────────────────────
-async function startReceive() {
-  role = 'receiver';
-  showView('view-receive');
+/* ── UI event wiring ──────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', () => {
+  connect();
 
-  // Check URL for ?join= param (from QR scan)
-  const params = new URLSearchParams(location.search);
-  const joinCode = params.get('join');
-  if (joinCode) {
-    document.getElementById('code-input').value = joinCode;
-    // Clear the URL param
-    history.replaceState(null, '', location.pathname);
+  // Check URL hash for room code
+  const hash = location.hash.slice(1);
+  if (hash) {
+    document.getElementById('join-code').value = hash;
   }
-}
 
-document.getElementById('btn-join').onclick = async () => {
-  const code = document.getElementById('code-input').value.trim().toUpperCase();
-  if (code.length < 4) return;
-
-  ws = createSignaler();
-  await ws.ready();
-
-  ws.on('room-joined', (msg) => {
-    roomCode = msg.code;
-    document.getElementById('joined-code').textContent = roomCode;
-    showView('view-receive-wait');
-
-    // Set up WebRTC — receiver waits for data channel
-    rtc = new RTCConnection(
-      ws,
-      false,     // isReceiver
-      (ch) => {
-        dataChannel = ch;
-        // Start listening for file data
-        receiveFile(ch, {
-          onMeta: ({ name, size }) => {
-            setTransferInfo(name, size);
-            resetProgress();
-            showView('view-transfer');
-          },
-          onProgress: updateProgress,
-          onComplete: (blob, name) => {
-            showDone(`Received ${name} (${formatSize(blob.size)})`);
-          },
-          onError: (err) => showError(`Receive error: ${err?.message || 'unknown'}`),
-        });
-      },
-      () => showError('Peer disconnected'),
-    );
+  // Send button
+  document.getElementById('btn-send')?.addEventListener('click', () => {
+    const password = document.getElementById('create-password')?.value || '';
+    wsSend({ type: 'create', password: password || undefined });
+    role = 'sender';
   });
 
-  ws.on('peer-left', () => showError('Peer disconnected'));
-  ws.on('room-expired', () => showError('Room expired'));
-  ws.on('error', (msg) => showError(msg.message));
+  // Join button
+  document.getElementById('btn-join')?.addEventListener('click', () => {
+    const code = document.getElementById('join-code')?.value?.trim();
+    if (!code) return;
+    // Hide previous errors
+    const errEl = document.getElementById('join-error');
+    if (errEl) errEl.style.display = 'none';
 
-  ws.send({ type: 'join', code });
-};
+    const password = document.getElementById('join-password')?.value || '';
+    wsSend({ type: 'join', code, password: password || undefined });
+    role = 'receiver';
+  });
 
-// Enter key on code input
-document.getElementById('code-input').onkeydown = (e) => {
-  if (e.key === 'Enter') document.getElementById('btn-join').click();
-};
+  // File picker (multi-file)
+  document.getElementById('file-input')?.addEventListener('change', async (e) => {
+    selectedFiles = e.target.files;
+    if (!selectedFiles?.length) return;
+    await setupRTCAndSend();
+  });
 
-// ── Helpers ────────────────────────────────────────────────────
-function showDone(message) {
-  document.getElementById('done-message').textContent = message;
-  showView('view-done');
-}
+  // Folder picker
+  document.getElementById('btn-folder')?.addEventListener('click', () => {
+    const input = document.getElementById('folder-input');
+    if (input) input.click();
+  });
+  document.getElementById('folder-input')?.addEventListener('change', async (e) => {
+    selectedFiles = e.target.files;
+    if (!selectedFiles?.length) return;
+    await setupRTCAndSend();
+  });
 
-function showError(message) {
-  document.getElementById('error-message').textContent = message;
-  showView('view-error');
-}
+  // Pick file button
+  document.getElementById('btn-pick-file')?.addEventListener('click', () => {
+    document.getElementById('file-input')?.click();
+  });
 
-function reset() {
-  rtc?.close();
-  ws?.close();
-  ws = null;
-  rtc = null;
-  dataChannel = null;
-  role = null;
-  roomCode = null;
-  fileInput.value = '';
-  document.getElementById('code-input').value = '';
-  showView('view-pick');
-  // Clear URL params
-  history.replaceState(null, '', location.pathname);
-}
-
-// ── Auto-join from QR link ─────────────────────────────────────
-const autoJoin = new URLSearchParams(location.search).get('join');
-if (autoJoin) {
-  startReceive();
-}
+  // New transfer
+  document.getElementById('btn-new')?.addEventListener('click', () => {
+    roomCode = null;
+    role = null;
+    selectedFiles = null;
+    encryptionKey = null;
+    rtc?.close();
+    rtc = null;
+    resetProgress();
+    hideFileList();
+    showView('pick');
+    location.hash = '';
+  });
+});
