@@ -13,10 +13,6 @@ import { statsRouter, adminRouter } from './src/stats.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-
-// Behind a hosting proxy (e.g. Render): use the forwarded client IP for rate limiting
-if (process.env.RENDER) app.set('trust proxy', 1);
-
 const server = createServer(app);
 
 /* ── Database ─────────────────────────────────────────────── */
@@ -35,6 +31,8 @@ app.use('/api', rateLimit({
   max:      Number(process.env.RATE_LIMIT_MAX)        || 100,
   standardHeaders: true,
   legacyHeaders:   false,
+  // On Render, traffic arrives via Cloudflare, which sets the real visitor IP here
+  keyGenerator: (req) => (process.env.RENDER && req.get('cf-connecting-ip')) || req.ip,
 }));
 
 /* ── Static files ─────────────────────────────────────────── */
