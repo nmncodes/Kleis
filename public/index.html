@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>deskdrop</title>
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>desk<span>drop</span></h1>
+      <p class="tagline">p2p file transfer · no upload · no signup</p>
+    </header>
+
+    <!-- Pick mode -->
+    <section id="view-pick" class="view active">
+      <div class="pick-row">
+        <button class="pick-btn" id="btn-send">
+          <span class="arrow">&#8593;</span>
+          send
+        </button>
+        <button class="pick-btn" id="btn-receive">
+          <span class="arrow">&#8595;</span>
+          receive
+        </button>
+      </div>
+    </section>
+
+    <!-- Sender: waiting -->
+    <section id="view-send-wait" class="view">
+      <div class="code-display">
+        <p class="hint">share this code</p>
+        <div class="room-code" id="room-code">------</div>
+        <canvas id="qr-canvas" width="120" height="120"></canvas>
+        <p class="hint">waiting for peer…</p>
+      </div>
+      <button class="btn-back" id="btn-cancel-send">cancel</button>
+    </section>
+
+    <!-- Sender: pick file -->
+    <section id="view-send-file" class="view">
+      <p class="status ok">peer connected</p>
+      <div class="drop-zone" id="drop-zone">
+        <p>drop a file here</p>
+        <p>—</p>
+        <input type="file" id="file-input" hidden>
+        <button class="btn" id="btn-pick-file">browse</button>
+      </div>
+    </section>
+
+    <!-- Receiver: enter code -->
+    <section id="view-receive" class="view">
+      <div class="code-entry">
+        <p class="hint">enter room code</p>
+        <input type="text" id="code-input" maxlength="6" placeholder="------" autocomplete="off" spellcheck="false">
+        <br><br>
+        <button class="btn" id="btn-join">connect</button>
+      </div>
+      <button class="btn-back" id="btn-cancel-receive">back</button>
+    </section>
+
+    <!-- Receiver: waiting for file -->
+    <section id="view-receive-wait" class="view">
+      <p class="status ok">connected to <span id="joined-code"></span></p>
+      <p class="hint">waiting for file…</p>
+    </section>
+
+    <!-- Transfer -->
+    <section id="view-transfer" class="view">
+      <div class="transfer-info">
+        <p class="file-name" id="transfer-name">—</p>
+        <p class="file-size" id="transfer-size">—</p>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+      <div class="progress-stats">
+        <span id="progress-pct">0%</span>
+        <span id="progress-speed">—</span>
+        <span id="progress-eta">—</span>
+      </div>
+    </section>
+
+    <!-- Done -->
+    <section id="view-done" class="view">
+      <div class="result">
+        <span class="icon ok">✓</span>
+        <p id="done-message">done</p>
+        <button class="btn" id="btn-again">again</button>
+      </div>
+    </section>
+
+    <!-- Error -->
+    <section id="view-error" class="view">
+      <div class="result">
+        <span class="icon err">✕</span>
+        <p id="error-message">failed</p>
+        <button class="btn" id="btn-retry">retry</button>
+      </div>
+    </section>
+
+    <footer>
+      <a href="/api/stats" target="_blank">stats</a>
+    </footer>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

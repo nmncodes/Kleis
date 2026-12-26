@@ -1,0 +1,178 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #111;
+  --fg: #ccc;
+  --dim: #666;
+  --hi: #fff;
+  --bar: #3b82f6;
+  --ok: #4ade80;
+  --err: #f87171;
+  --mono: 'SF Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 14px;
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  padding-top: 15vh;
+}
+
+.container { width: 100%; max-width: 440px; padding: 0 1.2rem; }
+
+/* ── Header ───────────────────────── */
+header { margin-bottom: 3rem; }
+header h1 { font-size: 1.3rem; font-weight: 400; color: var(--hi); letter-spacing: 2px; text-transform: uppercase; }
+header h1 span { color: var(--bar); }
+.tagline { color: var(--dim); font-size: 0.75rem; margin-top: 0.3rem; }
+
+/* ── Views ────────────────────────── */
+.view { display: none; }
+.view.active { display: block; }
+
+/* ── Mode pick ────────────────────── */
+.pick-row { display: flex; gap: 1px; }
+
+.pick-btn {
+  flex: 1;
+  padding: 1.4rem 0;
+  background: #1a1a1a;
+  border: 1px solid #222;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.15s;
+}
+.pick-btn:hover { background: #222; color: var(--hi); }
+.pick-btn .arrow { display: block; font-size: 1.2rem; margin-bottom: 0.4rem; color: var(--dim); }
+
+/* ── Room code ────────────────────── */
+.code-display { text-align: center; }
+
+.room-code {
+  font-size: 2.4rem;
+  font-weight: 700;
+  letter-spacing: 0.6rem;
+  color: var(--hi);
+  margin: 1.2rem 0;
+  user-select: all;
+}
+
+#qr-canvas {
+  margin: 0.8rem auto;
+  display: block;
+  width: 120px; height: 120px;
+  background: #fff;
+  padding: 6px;
+}
+
+/* ── Code entry ───────────────────── */
+.code-entry { text-align: center; }
+
+#code-input {
+  display: block;
+  width: 200px;
+  margin: 1rem auto;
+  padding: 0.6rem;
+  font-family: var(--mono);
+  font-size: 1.4rem;
+  letter-spacing: 0.4rem;
+  text-align: center;
+  text-transform: uppercase;
+  background: #0a0a0a;
+  border: 1px solid #333;
+  color: var(--hi);
+  outline: none;
+}
+#code-input:focus { border-color: var(--bar); }
+
+/* ── Buttons ──────────────────────── */
+.btn {
+  padding: 0.5rem 1.6rem;
+  background: none;
+  border: 1px solid #444;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+.btn:hover { border-color: var(--hi); color: var(--hi); }
+
+.btn-back {
+  display: block;
+  margin: 1.5rem auto 0;
+  background: none;
+  border: none;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.btn-back:hover { color: var(--fg); }
+
+/* ── Drop zone ────────────────────── */
+.drop-zone {
+  border: 1px dashed #333;
+  padding: 2.5rem 1rem;
+  text-align: center;
+  color: var(--dim);
+  font-size: 0.8rem;
+  transition: border-color 0.15s;
+}
+.drop-zone.over { border-color: var(--bar); }
+.drop-zone p { margin-bottom: 0.4rem; }
+
+.status { font-size: 0.8rem; margin-bottom: 1.2rem; }
+.status.ok { color: var(--ok); }
+
+.hint { color: var(--dim); font-size: 0.75rem; margin-top: 0.8rem; text-align: center; }
+
+/* ── Progress ─────────────────────── */
+.transfer-info { margin-bottom: 1rem; }
+.file-name { color: var(--hi); font-size: 0.85rem; word-break: break-all; }
+.file-size { color: var(--dim); font-size: 0.75rem; margin-top: 0.2rem; }
+
+.progress-track {
+  width: 100%;
+  height: 4px;
+  background: #222;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--bar);
+  transition: width 0.1s linear;
+}
+
+.progress-stats {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 0.4rem;
+  font-size: 0.7rem;
+  color: var(--dim);
+}
+
+/* ── Done / Error ─────────────────── */
+.result { text-align: center; padding: 2rem 0; }
+.result .icon { font-size: 1.4rem; margin-bottom: 0.8rem; display: block; }
+.result .icon.ok { color: var(--ok); }
+.result .icon.err { color: var(--err); }
+.result p { font-size: 0.85rem; margin-bottom: 1.2rem; }
+
+/* ── Footer ───────────────────────── */
+footer { margin-top: 4rem; font-size: 0.65rem; }
+footer a { color: var(--dim); text-decoration: none; }
+footer a:hover { color: var(--fg); }
+
+@media (max-width: 480px) {
+  .pick-row { flex-direction: column; }
+  body { padding-top: 8vh; }
+}
