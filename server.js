@@ -13,6 +13,10 @@ import { statsRouter, adminRouter } from './src/stats.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const app = express();
+
+// Behind a hosting proxy (e.g. Render): use the forwarded client IP for rate limiting
+if (process.env.RENDER) app.set('trust proxy', 1);
+
 const server = createServer(app);
 
 /* ── Database ─────────────────────────────────────────────── */
