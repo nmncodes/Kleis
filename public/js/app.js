@@ -1,6 +1,5 @@
 import { RTCConnection } from './rtc.js';
-import { sendFiles, receiveFiles } from './transfer.js';
-import { generateKey, exportKey, importKey } from './crypto.js';
+import { sendFiles, createReceiver } from './transfer.js';
 import { generateQR } from './qr.js';
 import {
   showView, updateProgress, resetProgress,
@@ -9,15 +8,21 @@ import {
   showEncryptionBadge, formatSize, formatSpeed, formatDuration,
 } from './ui.js';
 
+/** Parallel connections per transfer — see transfer.js for why this is faster. */
+const CONNECTIONS = 8;
+const KEEP_ALIVE_MS = 60_000;
+
 /* ── State ────────────────────────────────────────────────── */
 let ws = null;
-let rtc = null;
+let session = null;       // { id, conns, abort, receiver } — one transfer attempt
 let roomCode = null;
 let role = null;          // 'sender' | 'receiver'
 let selectedFiles = null; // FileList
-let encryptionKey = null; // CryptoKey (sender generates, receiver imports)
 let transferStart = 0;
-let totalBytes = 0;
+let keepAlive = null;
+// Files flow directly between browsers, so once a transfer is 'active' (or 'done')
+// trouble with the signaling server must not interrupt it.
+let phase = 'idle';       // 'idle' | 'active' | 'done'
 
 /* ── WebSocket ────────────────────────────────────────────── */
 function connect() {
@@ -46,6 +51,7 @@ function reconnect() {
   };
   ws.onclose = () => {
     console.log('[ws] reconnect failed');
+    if (phase !== 'idle') return;
     setStatusText('Reconnect failed');
     showView('error');
     document.getElementById('error-message').textContent =
@@ -77,6 +83,7 @@ async function handleSignal(msg) {
 
     case 'room-joined':
       roomCode = msg.code;
+      if (phase !== 'idle') break;
       if (msg.resuming) {
         setStatusText('Resumed — waiting for peer to restart…');
       } else {
@@ -100,6 +107,7 @@ async function handleSignal(msg) {
       break;
 
     case 'peer-resumed':
+      if (phase !== 'idle') break; // only signaling dropped; the transfer is unaffected
       setStatusText('Peer reconnected — restarting transfer…');
       // Re-establish WebRTC
       if (role === 'sender' && selectedFiles) {
@@ -108,28 +116,26 @@ async function handleSignal(msg) {
       break;
 
     case 'room-expired':
+      if (phase !== 'idle') break;
       showView('error');
       document.getElementById('error-message').textContent = 'Room expired.';
       break;
 
     case 'offer':
-      if (!rtc) rtc = new RTCConnection();
-      rtc.onIceCandidate = (c) => wsSend({ type: 'ice-candidate', candidate: c });
-      rtc.onChannel = (ch) => handleReceiverChannel(ch);
-      await rtc.acceptOffer(msg.sdp);
-      wsSend({ type: 'answer', sdp: rtc.localDescription });
+      await handleOffer(msg);
       break;
 
     case 'answer':
-      if (rtc) await rtc.acceptAnswer(msg.sdp);
+      await connectionFor(msg)?.acceptAnswer(msg.sdp);
       break;
 
     case 'ice-candidate':
-      if (rtc) await rtc.addIceCandidate(msg.candidate);
+      await connectionFor(msg)?.addIceCandidate(msg.candidate);
       break;
 
     case 'error':
       console.error('[server]', msg.message);
+      if (phase !== 'idle') break;
       // Show error for password / room not found
       if (msg.message.includes('Password') || msg.message.includes('Wrong password')) {
         const errEl = document.getElementById('join-error');
@@ -145,115 +151,181 @@ async function handleSignal(msg) {
   }
 }
 
+/* ── Peer connections ─────────────────────────────────────── */
+function openSession(id) {
+  closeSession();
+  session = { id, conns: [], abort: new AbortController(), receiver: null };
+  return session;
+}
+
+function closeSession() {
+  session?.conns.forEach((c) => c.close());
+  session = null;
+}
+
+function addConnection(s, index) {
+  const conn = new RTCConnection();
+  conn.onIceCandidate = (candidate) =>
+    wsSend({ type: 'ice-candidate', candidate, session: s.id, conn: index });
+  s.conns[index] = conn;
+  return conn;
+}
+
+/** The connection a signaling message belongs to; undefined if it's from an old session. */
+function connectionFor(msg) {
+  return msg.session === session?.id ? session.conns[msg.conn] : undefined;
+}
+
+function startTransfer() {
+  phase = 'active';
+  transferStart = Date.now();
+  clearInterval(keepAlive);
+  keepAlive = setInterval(() => wsSend({ type: 'ping' }), KEEP_ALIVE_MS);
+}
+
+function endTransfer(nextPhase) {
+  phase = nextPhase;
+  clearInterval(keepAlive);
+}
+
+function showTransferProgress(bytes, total) {
+  updateProgress(total ? Math.floor((bytes / total) * 100) : 100);
+  const elapsed = Date.now() - transferStart;
+  if (elapsed > 500) setSpeedInfo(formatSpeed((bytes / elapsed) * 1000));
+}
+
 /* ── Sender flow ──────────────────────────────────────────── */
 async function setupRTCAndSend() {
-  rtc = new RTCConnection();
-  rtc.onIceCandidate = (c) => wsSend({ type: 'ice-candidate', candidate: c });
+  const s = openSession(Math.random().toString(36).slice(2));
+  const files = Array.from(selectedFiles);
+  const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+  const label = `${files.length} file${files.length > 1 ? 's' : ''}`;
 
-  const channel = rtc.createChannel('file-transfer');
-  const offer = await rtc.createOffer();
-  wsSend({ type: 'offer', sdp: offer });
+  const channels = [];
+  for (let i = 0; i < CONNECTIONS; i++) {
+    const conn = addConnection(s, i);
+    const channel = conn.createChannel('file-transfer');
+    channels.push(channel);
+    conn.onFailed = () => {
+      // Extra connections that never came up are fine; the rest carry the load.
+      if (i === 0 || channel.readyState === 'open') {
+        s.abort.abort(new Error('Could not keep a direct connection to the receiver'));
+      }
+    };
+  }
 
-  channel.onopen = async () => {
+  channels[0].addEventListener('open', () => {
     showView('transfer');
     resetProgress();
     showEncryptionBadge(true);
-
-    // Generate encryption key
-    encryptionKey = await generateKey();
-
-    // Build file info
-    const files = Array.from(selectedFiles);
-    totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-    setTransferInfo(`Sending ${files.length} file${files.length > 1 ? 's' : ''} · ${formatSize(totalBytes)}`);
+    setTransferInfo(`Sending ${label} · ${formatSize(totalBytes)}`);
     showFileList(files);
+  });
 
-    // Notify server
-    transferStart = Date.now();
-    wsSend({
-      type: 'transfer-start',
-      fileName: files.length === 1 ? files[0].name : `${files.length} files`,
-      fileSize: totalBytes,
-      fileCount: files.length,
-    });
-
-    try {
-      await sendFiles(files, channel, {
-        encryptionKey,
-        onFileStart: (idx) => updateFileStatus(idx, 'sending'),
-        onFileComplete: (idx) => updateFileStatus(idx, 'done'),
-        onProgress: (sent) => {
-          const pct = Math.round((sent / totalBytes) * 100);
-          updateProgress(pct);
-          const elapsed = Date.now() - transferStart;
-          if (elapsed > 500) setSpeedInfo(formatSpeed((sent / elapsed) * 1000));
-        },
-      });
-
-      const durationMs = Date.now() - transferStart;
+  const sending = sendFiles(files, channels, {
+    maxMessageSize: () => s.conns[0].maxMessageSize,
+    signal: s.abort.signal,
+    onStart: () => {
+      startTransfer();
       wsSend({
-        type: 'transfer-complete',
-        chunks: 0,
-        durationMs,
-        speedBps: Math.round((totalBytes / durationMs) * 1000),
+        type: 'transfer-start',
+        fileName: files.length === 1 ? files[0].name : `${files.length} files`,
+        fileSize: totalBytes,
         fileCount: files.length,
-        totalBytes,
       });
+    },
+    onFileStart: (idx) => updateFileStatus(idx, 'sending'),
+    onFileComplete: (idx) => updateFileStatus(idx, 'done'),
+    onProgress: (bytes) => showTransferProgress(bytes, totalBytes),
+  });
 
-      showView('done');
-      document.getElementById('done-message').textContent =
-        `Sent ${files.length} file${files.length > 1 ? 's' : ''} (${formatSize(totalBytes)}) in ${formatDuration(durationMs)}`;
+  s.conns.forEach(async (conn, i) => {
+    try {
+      wsSend({ type: 'offer', sdp: await conn.createOffer(), session: s.id, conn: i });
     } catch (err) {
-      console.error('[send]', err);
-      wsSend({ type: 'transfer-failed', reason: err.message });
-      showView('error');
-      document.getElementById('error-message').textContent = `Transfer failed: ${err.message}`;
+      if (i === 0) s.abort.abort(err);
     }
-  };
+  });
+
+  try {
+    await sending;
+    if (session !== s) return;
+    endTransfer('done');
+    closeSession();
+
+    const durationMs = Math.max(1, Date.now() - transferStart);
+    wsSend({
+      type: 'transfer-complete',
+      chunks: 0,
+      durationMs,
+      speedBps: Math.round((totalBytes / durationMs) * 1000),
+      fileCount: files.length,
+      totalBytes,
+    });
+    showView('done');
+    document.getElementById('done-message').textContent =
+      `Sent ${label} (${formatSize(totalBytes)}) in ${formatDuration(durationMs)}`;
+  } catch (err) {
+    if (session !== s) return; // replaced by a newer attempt
+    console.error('[send]', err);
+    endTransfer('idle');
+    closeSession();
+    wsSend({ type: 'transfer-failed', reason: err.message });
+    showView('error');
+    document.getElementById('error-message').textContent = `Transfer failed: ${err.message}`;
+  }
 }
 
 /* ── Receiver flow ────────────────────────────────────────── */
-function handleReceiverChannel(channel) {
-  channel.onopen = () => {
-    showView('transfer');
-    resetProgress();
-    showEncryptionBadge(true);
-    setTransferInfo('Receiving files…');
-  };
+async function handleOffer(msg) {
+  const s = session?.id === msg.session ? session : openReceiverSession(msg.session);
+  const isControl = msg.conn === 0;
+  const conn = addConnection(s, msg.conn);
+  let channel = null;
 
-  receiveFiles(channel, {
-    onKeyReceived: () => setStatusText('Encryption key received'),
-    onBatchStart: (count) => {
-      setTransferInfo(`Receiving ${count} file${count > 1 ? 's' : ''}…`);
-      transferStart = Date.now();
+  conn.onChannel = (ch) => {
+    channel = ch;
+    s.receiver.addChannel(ch, isControl);
+  };
+  conn.onFailed = () => {
+    if (isControl || channel?.readyState === 'open') {
+      s.receiver.fail(new Error('Could not keep a direct connection to the sender'));
+    }
+  };
+  await conn.acceptOffer(msg.sdp);
+  wsSend({ type: 'answer', sdp: conn.localDescription, session: s.id, conn: msg.conn });
+}
+
+function openReceiverSession(id) {
+  const s = openSession(id);
+  s.receiver = createReceiver({
+    onStart: (files) => {
+      if (session !== s) return;
+      startTransfer();
+      showView('transfer');
+      resetProgress();
+      showEncryptionBadge(true);
+      const size = formatSize(files.reduce((sum, f) => sum + f.size, 0));
+      setTransferInfo(files.length === 1
+        ? `Receiving: ${files[0].name} (${size})`
+        : `Receiving ${files.length} files · ${size}`);
     },
-    onFileMeta: (meta) => {
-      const fileList = [];
-      // We only know about files as they come
-      fileList.push({ name: meta.name, size: meta.size });
-      setTransferInfo(`Receiving: ${meta.name} (${formatSize(meta.size)})`);
-    },
-    onFileProgress: (received, fileSize) => {
-      const pct = Math.round((received / fileSize) * 100);
-      updateProgress(pct);
-      const elapsed = Date.now() - transferStart;
-      if (elapsed > 500) setSpeedInfo(formatSpeed((received / elapsed) * 1000));
-    },
-    onFileComplete: (meta) => {
-      console.log(`[recv] file complete: ${meta.name}`);
-    },
-    onBatchComplete: (fileCount, totalSize) => {
-      const durationMs = Date.now() - transferStart;
+    onProgress: showTransferProgress,
+    onComplete: (fileCount, totalSize) => {
+      endTransfer('done');
       showView('done');
       document.getElementById('done-message').textContent =
-        `Received ${fileCount} file${fileCount > 1 ? 's' : ''} (${formatSize(totalSize)}) in ${formatDuration(durationMs)}`;
+        `Received ${fileCount} file${fileCount > 1 ? 's' : ''} (${formatSize(totalSize)}) in ${formatDuration(Date.now() - transferStart)}`;
     },
     onError: (err) => {
+      if (session !== s) return;
       console.error('[recv]', err);
+      endTransfer('idle');
       showView('error');
-      document.getElementById('error-message').textContent = `Receive failed: ${err}`;
+      document.getElementById('error-message').textContent = `Receive failed: ${err.message}`;
     },
   });
+  return s;
 }
 
 /* ── UI event wiring ──────────────────────────────────────── */
@@ -314,9 +386,8 @@ document.addEventListener('DOMContentLoaded', () => {
     roomCode = null;
     role = null;
     selectedFiles = null;
-    encryptionKey = null;
-    rtc?.close();
-    rtc = null;
+    phase = 'idle';
+    closeSession();
     resetProgress();
     hideFileList();
     showView('pick');

@@ -20,6 +20,13 @@ export class RTCConnection {
     /** Set to (channel) => {} to handle incoming data channels (receiver side). */
     this.onChannel = null;
 
+    /** Set to () => {} to learn that the connection could not be made or was lost. */
+    this.onFailed = null;
+
+    this.pc.onconnectionstatechange = () => {
+      if (this.pc.connectionState === 'failed') this.onFailed?.();
+    };
+
     this.pc.onicecandidate = (e) => {
       if (e.candidate && this.onIceCandidate) {
         this.onIceCandidate(e.candidate);
@@ -34,6 +41,11 @@ export class RTCConnection {
 
   get localDescription() {
     return this.pc.localDescription;
+  }
+
+  /** Largest data channel message both sides accept (known once connected). */
+  get maxMessageSize() {
+    return this.pc.sctp?.maxMessageSize;
   }
 
   /** Create an outgoing data channel. */

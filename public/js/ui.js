@@ -21,9 +21,9 @@ export function resetProgress() {
 }
 
 /* ── Transfer info labels ─────────────────────────────────── */
-export function setTransferInfo(html) {
+export function setTransferInfo(text) {
   const el = document.getElementById('transfer-info');
-  if (el) el.innerHTML = html;
+  if (el) el.textContent = text;
 }
 
 export function setSpeedInfo(text) {

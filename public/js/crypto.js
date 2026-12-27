@@ -16,6 +16,10 @@
 const ALGO = 'AES-GCM';
 const KEY_LENGTH = 256;
 const IV_LENGTH = 12; // bytes
+const TAG_LENGTH = 16; // bytes, appended by AES-GCM
+
+/** Bytes encryptChunk adds on top of header and plaintext. */
+export const FRAME_OVERHEAD = IV_LENGTH + TAG_LENGTH;
 
 /** Generate a random AES-256-GCM key. */
 export async function generateKey() {
@@ -43,36 +47,37 @@ export async function importKey(jwk) {
 }
 
 /**
- * Encrypt a chunk (ArrayBuffer).
- * Returns ArrayBuffer with format: [12-byte IV][ciphertext]
+ * Encrypt a chunk (Uint8Array).
+ * Returns ArrayBuffer with format: [header][12-byte IV][ciphertext]
+ * The header is sent in the clear but authenticated, so it can't be altered.
  */
-export async function encryptChunk(key, plaintext) {
+export async function encryptChunk(key, header, plaintext) {
   const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
   const ciphertext = await crypto.subtle.encrypt(
-    { name: ALGO, iv },
+    { name: ALGO, iv, additionalData: header },
     key,
     plaintext,
   );
 
-  // Prepend IV to ciphertext
-  const result = new Uint8Array(IV_LENGTH + ciphertext.byteLength);
-  result.set(iv, 0);
-  result.set(new Uint8Array(ciphertext), IV_LENGTH);
+  const result = new Uint8Array(header.byteLength + IV_LENGTH + ciphertext.byteLength);
+  result.set(header, 0);
+  result.set(iv, header.byteLength);
+  result.set(new Uint8Array(ciphertext), header.byteLength + IV_LENGTH);
   return result.buffer;
 }
 
 /**
- * Decrypt a chunk (ArrayBuffer with prepended IV).
+ * Decrypt a message produced by encryptChunk.
  * Returns the original plaintext ArrayBuffer.
  */
-export async function decryptChunk(key, data) {
-  const bytes = new Uint8Array(data);
-  const iv = bytes.slice(0, IV_LENGTH);
-  const ciphertext = bytes.slice(IV_LENGTH);
-
+export async function decryptChunk(key, data, headerLength) {
   return crypto.subtle.decrypt(
-    { name: ALGO, iv },
+    {
+      name: ALGO,
+      iv: new Uint8Array(data, headerLength, IV_LENGTH),
+      additionalData: new Uint8Array(data, 0, headerLength),
+    },
     key,
-    ciphertext,
+    new Uint8Array(data, headerLength + IV_LENGTH),
   );
 }

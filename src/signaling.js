@@ -14,6 +14,7 @@ import { WebSocketServer } from 'ws';
  *     { type: "transfer-start", fileName, fileSize, fileCount }
  *     { type: "transfer-complete", chunks, durationMs, speedBps, fileCount, totalBytes }
  *     { type: "transfer-failed", reason }
+ *     { type: "ping" }                               → keep the room (and host) alive during a transfer
  *     { type: "resume", code }                      → reconnect to existing room for resume
  *
  *   Server → Client:
@@ -137,6 +138,11 @@ export function createSignaling(httpServer, rooms, db) {
           if (peer?.readyState === 1) send(peer, msg);
           break;
         }
+
+        // ── Keep-alive — rooms.get() refreshes lastActivity ──────
+        case 'ping':
+          if (myRoom) rooms.get(myRoom);
+          break;
 
         // ── Transfer lifecycle ───────────────────────────────────
         case 'transfer-start': {
