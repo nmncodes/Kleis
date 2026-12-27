@@ -25,6 +25,18 @@ const rooms = new RoomManager({
   resumeGraceMs: Number(process.env.RESUME_GRACE_MS)    || 300_000,
 });
 
+/* ── Health check (for uptime monitors; not rate limited) ─── */
+app.get('/health', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    db.prepare('SELECT 1').get();
+    res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('[health]', err);
+    res.status(503).json({ status: 'error' });
+  }
+});
+
 /* ── Rate limiter ─────────────────────────────────────────── */
 app.use('/api', rateLimit({
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,

@@ -32,10 +32,13 @@
 import { exportKey, importKey, encryptChunk, decryptChunk, FRAME_OVERHEAD } from './crypto.js';
 
 const HEADER_SIZE      = 12;
-const CHUNK_SIZE       = 128 * 1024;
+const CHUNK_SIZE       = 64 * 1024;
 const BLOCK_SIZE       = 4 * 1024 * 1024;   // unit of file reads; chunks never cross a block
-const LANE_BUFFER_HIGH = 1024 * 1024;       // stop feeding a lane above this…
-const LANE_BUFFER_LOW  = 256 * 1024;        // …and resume below this
+// Queued data can't be recalled, so queue only about QUEUE_SECONDS' worth: enough to
+// keep the link busy, little enough that Pause and control messages act promptly.
+const QUEUE_SECONDS    = 0.5;
+const LANE_BUFFER_MIN  = 64 * 1024;
+const LANE_BUFFER_MAX  = 1024 * 1024;
 const MAX_UNACKED      = 64 * 1024 * 1024;  // bounds receiver memory if its disk is slow
 const ACK_BYTES        = 1024 * 1024;
 const ACK_INTERVAL_MS  = 200;
@@ -74,6 +77,8 @@ export function sendFiles(files, channels, opts = {}) {
     let acked = 0;
     let allocated = 0;
     let paused = !!opts.paused;
+    let laneBuffer = 128 * 1024;
+    let measuredFrom = null; // { bytes, time } — start of the current speed measurement
     let waiters = [];
 
     const wake = () => { const w = waiters; waiters = []; w.forEach((fn) => fn()); };
@@ -104,7 +109,8 @@ export function sendFiles(files, channels, opts = {}) {
       for (;;) {
         // Event-driven rather than polled: timers are throttled in background tabs.
         while (!finished
-          && (paused || channel.bufferedAmount > LANE_BUFFER_HIGH || allocated - acked > MAX_UNACKED)) {
+          && (paused || channel.bufferedAmount > laneBuffer || allocated - acked > MAX_UNACKED)) {
+          channel.bufferedAmountLowThreshold = laneBuffer / 2;
           await changed();
         }
         if (finished) return;
@@ -120,18 +126,28 @@ export function sendFiles(files, channels, opts = {}) {
       }
     }
 
+    function adaptLaneBuffer() {
+      const now = performance.now();
+      measuredFrom ??= { bytes: acked, time: now };
+      const seconds = (now - measuredFrom.time) / 1000;
+      if (seconds < 1) return;
+      const perLane = (acked - measuredFrom.bytes) / seconds / channels.length;
+      laneBuffer = Math.min(LANE_BUFFER_MAX, Math.max(LANE_BUFFER_MIN, perLane * QUEUE_SECONDS));
+      measuredFrom = { bytes: acked, time: now };
+    }
+
     // The sender owns the pause state and announces every change, so both sides
     // always end up agreeing even if they press the button at the same time.
     function setPaused(value) {
       if (finished) return;
       paused = value;
+      measuredFrom = null;
       if (ctrl.readyState === 'open') sendJson(ctrl, { type: 'pause', paused });
       wake();
     }
 
     function startLanes() {
       for (const channel of channels) {
-        channel.bufferedAmountLowThreshold = LANE_BUFFER_LOW;
         channel.onbufferedamountlow = wake;
         const run = () => runLane(channel).catch(fail);
         if (channel.readyState === 'open') run();
@@ -156,7 +172,7 @@ export function sendFiles(files, channels, opts = {}) {
         setPaused(paused);
         startLanes();
       }
-      else if (msg.type === 'ack') { acked = msg.bytes; onProgress?.(acked); wake(); }
+      else if (msg.type === 'ack') { acked = msg.bytes; adaptLaneBuffer(); onProgress?.(acked); wake(); }
       else if (msg.type === 'pause') { setPaused(msg.paused === true); onPause?.(paused); }
       else if (msg.type === 'file-done') onFileComplete?.(msg.fileIndex);
       else if (msg.type === 'complete') finish(resolve);

@@ -63,6 +63,7 @@ npm start               # → http://localhost:3000
 
 | Endpoint | Description |
 |---|---|
+| `GET /health` | Health check for uptime monitors: 200 `{"status":"ok"}`, or 503 if the database is down |
 | `GET /api/stats` | Aggregate stats (rooms, transfers, bytes, avg speed) |
 | `GET /api/transfers` | Last 50 transfer records |
 | `GET /api/rooms` | Current room count (waiting vs paired) |
@@ -72,6 +73,7 @@ npm start               # → http://localhost:3000
 - **Raw WebRTC over PeerJS** — full control over ICE, SDP, and data channel config
 - **Parallel connections** — each transfer is spread over 8 peer connections with independent congestion control, so packet loss doesn't stall the whole transfer
 - **Back-pressure** — each connection is refilled as its buffer drains, and the sender never gets more than 64 MB ahead of what the receiver has stored
+- **Pause / resume** — either side can pause; the send queue is kept to about half a second of data so it takes effect quickly
 - **Resumable transfers** — if the connection drops, both sides reconnect automatically (for up to 5 min, with both tabs left open) and only the missing data is sent
 - **Room TTL** — rooms auto-expire after 10 min of inactivity (active transfers keep theirs alive); reaper runs every 30s
 - **Per-IP rate limiting** — max 10 rooms per IP, 100 API requests per 15 min
