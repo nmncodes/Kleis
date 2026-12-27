@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'fs';
 
-export function initDb(path = 'data/Synapse.db') {
+export function initDb(path = 'data/Kleis.db') {
   mkdirSync('data', { recursive: true });
   const db = new Database(path);
   db.pragma('journal_mode = WAL');

@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Fileslinger",
-  "short_name": "Fileslinger",
+  "name": "Kleis",
+  "short_name": "Kleis",
   "description": "Send large files browser to browser. Free, encrypted, no sign-up.",
   "start_url": "/",
   "scope": "/",

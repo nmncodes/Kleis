@@ -102,5 +102,5 @@ createSignaling(server, rooms, db);
 
 /* ── Start ────────────────────────────────────────────────── */
 server.listen(PORT, () => {
-  console.log(`Fileslinger running on http://localhost:${PORT}`);
+  console.log(`Kleis running on http://localhost:${PORT}`);
 });

@@ -1,4 +1,4 @@
-# Fileslinger
+# Kleis
 
 Browser-to-browser file transfer via WebRTC. No server storage, no sign-up.
 

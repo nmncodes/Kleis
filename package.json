@@ -1,5 +1,5 @@
 {
-  "name": "fileslinger",
+  "name": "kleis",
   "version": "1.0.0",
   "description": "Browser-to-browser file transfer via WebRTC — no server storage",
   "type": "module",
