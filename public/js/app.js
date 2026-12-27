@@ -1,44 +1,41 @@
-import { RTCConnection } from './rtc.js';
-import { sendFiles, createReceiver, ConnectionLostError } from './transfer.js';
-import { generateKey } from './crypto.js';
+import { Outbound } from './outbound.js';
+import { Inbound } from './inbound.js';
+import { loadIceServers } from './rtc.js';
+import { canSaveToFolder } from './storage.js';
+import { FAREWELL_MS } from './transfer-state.js';
+import { acceptDrops } from './drop.js';
 import { generateQR } from './qr.js';
 import {
-  showView, updateProgress, resetProgress,
-  setTransferInfo, setSpeedInfo, setStatusText,
-  showFileList, updateFileStatus, hideFileList,
-  showEncryptionBadge, setPauseButton, formatSize, formatSpeed, formatDuration,
+  showView, currentView, setText, setHidden, showMessage, showProgress, describeSpeed, showRoute,
+  showList, formatSize, formatDuration, countFiles,
 } from './ui.js';
 
-/** Parallel connections per transfer — see transfer.js for why this is faster. */
-const CONNECTIONS = 8;
-const KEEP_ALIVE_MS = 60_000;
+/** Parallel connections per receiver — see transfer.js for why this is faster. */
+const LANES = 8;
+const LANES_MULTI = 4; // several receivers already mean several connections
+const PING_MS = 60_000;
 const RECONNECT_MS = 2_000;
-const CONNECT_TIMEOUT_MS = 30_000;
-/** How long to keep trying to resume; the server holds the room for RESUME_GRACE_MS. */
-const RESUME_WINDOW_MS = 300_000;
+const ICE_REFRESH_MS = 60 * 60 * 1000; // relay credentials expire
 
 /* ── State ────────────────────────────────────────────────── */
 let ws = null;
-let session = null;       // { id, conns, abort } — one set of peer connections
-let roomCode = null;
-let role = null;          // 'sender' | 'receiver'
-let resumeToken = null;   // proves to the server that a room seat is ours
 let reconnectTimer = null;
-let outgoing = null;      // sender: { id, key, files, totalBytes, label, started }
-let receiver = null;      // receiver: keeps received data across reconnects
-let transferStart = 0;
-let speedFrom = { bytes: 0, time: 0 }; // speed is measured since the last (re)start
-let bytesDone = 0;
-let keepAlive = null;
-let giveUpTimer = null;
-let pausedAt = 0;         // when someone pressed Pause; 0 while running
-let sendPause = null;     // tells the other side about our Pause button
-// Files flow directly between browsers, so once a transfer is 'active' (or 'done')
-// trouble with the signaling server must not interrupt it.
-let phase = 'idle';       // 'idle' | 'active' | 'reconnecting' (connection lost) | 'done'
+let room = null;     // { code, token, role: 'sender' | 'receiver', multi, closing }
+let errorBox = 'join-error'; // where to show the server's answer to our last request
 
-/* ── WebSocket ────────────────────────────────────────────── */
-/** Open a new signaling socket (replacing any old one) and reclaim our room seat, if any. */
+// Sender
+let batch = null;    // { files, paths, total } chosen for sending
+const receivers = new Map(); // peer id → { name, online, outbound }
+let receiverCount = 0;
+let setFileStatus = () => {};
+
+// Receiver
+let inbound = null;
+
+const $ = (id) => document.getElementById(id);
+
+/* ── Server connection ────────────────────────────────────── */
+/** Open a new signaling socket (replacing any old one) and reclaim our seat, if any. */
 function connect() {
   clearTimeout(reconnectTimer);
   const old = ws;
@@ -48,485 +45,448 @@ function connect() {
   old?.close();
 
   socket.onopen = () => {
-    console.log('[ws] connected');
-    if (resumeToken) wsSend({ type: 'resume', code: roomCode, token: resumeToken });
+    if (room) send({ type: 'resume', code: room.code, token: room.token });
   };
   socket.onclose = () => {
-    if (ws !== socket) return; // replaced
-    console.log('[ws] disconnected');
-    if (!resumeToken) return;
-    if (phase === 'idle') setStatusText('Connection lost — reconnecting…');
-    scheduleReconnect();
+    if (ws === socket) reconnectSoon();
   };
-  socket.onerror = (e) => console.error('[ws] error', e);
-  socket.onmessage = (e) => { if (ws === socket) handleSignal(JSON.parse(e.data)); };
+  socket.onmessage = (e) => {
+    if (ws === socket) handleMessage(JSON.parse(e.data)).catch((err) => console.error('[signal]', err));
+  };
 }
 
-function scheduleReconnect() {
+/** Also used when a peer connection drops: after a network change the socket may be silently dead. */
+function reconnectSoon() {
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, RECONNECT_MS);
 }
 
-function wsSend(data) {
-  if (ws?.readyState === 1) ws.send(JSON.stringify(data));
+function send(msg) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
-/* ── Signal handler ───────────────────────────────────────── */
-async function handleSignal(msg) {
-  switch (msg.type) {
+function leaveRoom(reason) {
+  if (!room) return;
+  room = null;
+  send({ type: 'leave', reason });
+}
 
+/** Leave once a final "cancelled" has had time to reach the other side directly. */
+function leaveRoomSoon(reason) {
+  const leaving = room;
+  setTimeout(() => { if (room === leaving) leaveRoom(reason); }, FAREWELL_MS);
+}
+
+/* ── Messages from the server ─────────────────────────────── */
+async function handleMessage(msg) {
+  switch (msg.type) {
     case 'room-created':
-      roomCode = msg.code;
-      resumeToken = msg.token;
-      document.getElementById('room-code').textContent = msg.code;
-      document.getElementById('room-link').textContent =
-        `${location.origin}#${msg.code}`;
-      generateQR(`${location.origin}#${msg.code}`, document.getElementById('qr'));
-      if (msg.hasPassword) {
-        document.getElementById('password-badge').style.display = 'inline-block';
-      }
-      showView('send-wait');
+      room = { code: msg.code, token: msg.token, role: 'sender', multi: msg.multi };
+      showRoom(msg.hasPassword);
       break;
 
     case 'room-joined':
-      roomCode = msg.code;
-      resumeToken = msg.token;
-      setStatusText('Connected — waiting for files…');
+      room = { code: msg.code, token: msg.token, role: 'receiver' };
+      newInbound();
       showView('receive-wait');
       break;
 
     case 'room-resumed':
-      if (msg.peerOnline) resumeSending();
-      else if (phase === 'reconnecting') setTransferInfo('Waiting for the other device to come back…');
-      else if (phase === 'idle') setStatusText('Reconnected — waiting for peer…');
-      break;
-
-    case 'resume-failed':
-    case 'room-expired':
-      resumeToken = null;
-      if (phase === 'reconnecting') {
-        giveUp('The room is no longer available');
-      } else if (phase === 'idle') {
-        showError('The room has expired. Please start a new transfer.');
+      if (room?.role === 'sender') {
+        const known = new Set(msg.peers.map((p) => p.id));
+        for (const id of [...receivers.keys()]) if (!known.has(id)) removeReceiver(id, 'left');
+        for (const { id, online } of msg.peers) setReceiverOnline(id, online);
       }
       break;
 
     case 'peer-joined':
-      // Someone new took the receiver's seat; they have none of an earlier transfer.
-      endTransfer('idle');
-      closeSession();
-      outgoing = null;
-      setStatusText('Peer connected');
-      showView('send-file');
+    case 'peer-resumed':
+      if (room?.role === 'sender') setReceiverOnline(msg.peer, true);
       break;
 
     case 'peer-left':
-      if (msg.resumable) {
-        setStatusText('Peer disconnected — waiting for reconnect…');
-      } else {
-        showView('error');
-        document.getElementById('error-message').textContent = 'Peer disconnected.';
-      }
+      if (room?.role === 'sender') setReceiverOnline(msg.peer, false);
       break;
 
-    case 'peer-resumed':
-      resumeSending();
+    case 'peer-gone':
+      if (room?.role === 'sender') removeReceiver(msg.peer, msg.reason);
+      else senderGone(msg.reason);
       break;
 
     case 'offer':
-      await handleOffer(msg);
+      if (inbound?.state === 'failed') break;
+      await inbound?.handle(msg);
       break;
 
     case 'answer':
-      await connectionFor(msg)?.acceptAnswer(msg.sdp);
+    case 'ice-candidate':
+      if (room?.role === 'sender') await receivers.get(msg.peer)?.outbound?.handle(msg);
+      else await inbound?.handle(msg);
       break;
 
-    case 'ice-candidate':
-      await connectionFor(msg)?.addIceCandidate(msg.candidate);
+    case 'resume-failed':
+    case 'room-expired':
+      roomLost();
       break;
 
     case 'error':
-      console.error('[server]', msg.message);
-      if (phase !== 'idle') break;
-      // Show error for password / room not found
-      if (msg.message.includes('Password') || msg.message.includes('Wrong password')) {
-        const errEl = document.getElementById('join-error');
-        if (errEl) { errEl.textContent = msg.message; errEl.style.display = 'block'; }
-      } else if (msg.message.includes('Room not found')) {
-        const errEl = document.getElementById('join-error');
-        if (errEl) { errEl.textContent = 'Room not found'; errEl.style.display = 'block'; }
-      } else {
-        showView('error');
-        document.getElementById('error-message').textContent = msg.message;
+      if (!room) {
+        batch = null; // chosen by dropping files, but there's no room to send them in
+        const el = $(errorBox);
+        el.textContent = msg.message === 'Room not found'
+          ? 'Room not found. Check the code, or ask the sender for a new link.' : msg.message;
+        el.hidden = false;
       }
+      console.warn('[server]', msg.message);
       break;
   }
 }
 
-/* ── Peer connections ─────────────────────────────────────── */
-function openSession(id) {
-  closeSession();
-  session = { id, conns: [], abort: new AbortController() };
-  return session;
-}
-
-function closeSession() {
-  session?.conns.forEach((c) => c.close());
-  session = null;
-}
-
-function addConnection(s, index) {
-  const conn = new RTCConnection();
-  conn.onIceCandidate = (candidate) =>
-    wsSend({ type: 'ice-candidate', candidate, session: s.id, conn: index });
-  s.conns[index] = conn;
-  return conn;
-}
-
-/** The connection a signaling message belongs to; undefined if it's from an old session. */
-function connectionFor(msg) {
-  return msg.session === session?.id ? session.conns[msg.conn] : undefined;
-}
-
-/** Data starts flowing: a new transfer, or a paused one that already has bytesHeld. */
-function startTransfer(bytesHeld) {
-  if (phase === 'idle' || phase === 'done') transferStart = Date.now();
-  phase = 'active';
-  setPauseButton({ enabled: true, paused: !!pausedAt });
-  if (pausedAt) setSpeedInfo('Paused');
-  bytesDone = bytesHeld;
-  speedFrom = { bytes: bytesHeld, time: Date.now() };
-  clearTimeout(giveUpTimer);
-  clearInterval(keepAlive);
-  keepAlive = setInterval(() => wsSend({ type: 'ping' }), KEEP_ALIVE_MS);
-}
-
-function endTransfer(nextPhase) {
-  phase = nextPhase;
-  pausedAt = 0;
-  sendPause = null;
-  setPauseButton({ enabled: false, paused: false });
-  clearInterval(keepAlive);
-  clearTimeout(giveUpTimer);
-}
-
-/** Pause or Resume was pressed, here or on the other side. */
-function showPaused(paused) {
-  if (phase !== 'active' || paused === !!pausedAt) return;
-  if (paused) {
-    pausedAt = Date.now();
-  } else {
-    transferStart += Date.now() - pausedAt; // paused time doesn't count towards duration or speed
-    pausedAt = 0;
-    speedFrom = { bytes: bytesDone, time: Date.now() };
+/** The server no longer knows our room. Running transfers don't need it, unless they drop. */
+function roomLost() {
+  room = null;
+  const reason = new Error('The room is no longer available');
+  if (inbound) {
+    if (needsServer(inbound)) inbound.fail(reason);
+  } else if (batch && receivers.size) {
+    for (const { outbound } of receivers.values()) {
+      if (outbound && needsServer(outbound)) outbound.fail(reason);
+    }
+  } else if (currentView() !== 'pick') {
+    showMessage('Room expired', 'Please start a new transfer.');
   }
-  setPauseButton({ enabled: true, paused });
-  setSpeedInfo(paused ? 'Paused' : '');
 }
 
-/** The peer connection dropped mid-transfer: reconnect and carry on where we stopped. */
-function reconnectTransfer() {
-  if (phase !== 'reconnecting') {
-    phase = 'reconnecting';
-    giveUpTimer = setTimeout(
-      () => giveUp('Connection lost and could not be restored'), RESUME_WINDOW_MS);
-  }
-  closeSession();
-  setPauseButton({ enabled: false, paused: !!pausedAt });
-  setTransferInfo('Connection lost — reconnecting, progress is saved…');
-  setSpeedInfo('');
-  // Always use a fresh socket: after a network change the old one may be silently dead.
-  scheduleReconnect();
-}
+const needsServer = (transfer) => ['waiting', 'connecting', 'reconnecting'].includes(transfer.state);
 
-function giveUp(reason) {
-  const err = new Error(reason);
-  if (role === 'receiver') receiver?.fail(err);
-  else failSending(err);
-  // Leave the room so a late reconnect can't restart the transfer from zero.
-  resumeToken = null;
-  clearTimeout(reconnectTimer);
-  ws?.close();
-}
-
-function showError(text) {
-  showView('error');
-  document.getElementById('error-message').textContent = text;
-}
-
-function showTransferProgress(bytes, total) {
-  bytesDone = bytes;
-  updateProgress(total ? Math.floor((bytes / total) * 100) : 100);
-  const elapsed = Date.now() - speedFrom.time;
-  if (elapsed > 500 && !pausedAt) setSpeedInfo(formatSpeed(((bytes - speedFrom.bytes) / elapsed) * 1000));
-}
-
-/* ── Sender flow ──────────────────────────────────────────── */
-async function startSending(input) {
-  const files = Array.from(input.files);
-  if (!files.length) return;
-  outgoing = {
-    id: randomId(),
-    key: await generateKey(),
-    files,
-    totalBytes: files.reduce((sum, f) => sum + f.size, 0),
-    label: `${files.length} file${files.length > 1 ? 's' : ''}`,
-    started: false,
-  };
-  await sendOutgoing();
-}
-
-/** Both peers are reachable again. Does nothing if the transfer itself never stopped. */
-function resumeSending() {
-  if (outgoing && (phase === 'reconnecting' || phase === 'idle')) sendOutgoing();
-}
-
-/** One attempt at sending `outgoing`; the receiver tells us what it already has. */
-async function sendOutgoing() {
-  const s = openSession(randomId());
-  const transfer = outgoing;
-  const { files, totalBytes, label } = transfer;
-
-  const channels = [];
-  for (let i = 0; i < CONNECTIONS; i++) {
-    const conn = addConnection(s, i);
-    const channel = conn.createChannel('file-transfer');
-    channels.push(channel);
-    conn.onFailed = () => {
-      // Extra connections that never came up are fine; the rest carry the load.
-      if (i === 0 || channel.readyState === 'open') {
-        s.abort.abort(new ConnectionLostError('Could not keep a direct connection to the receiver'));
-      }
-    };
-  }
-
-  const connectTimer = setTimeout(
-    () => s.abort.abort(new ConnectionLostError('Could not connect to the receiver')), CONNECT_TIMEOUT_MS);
-  channels[0].addEventListener('open', () => {
-    clearTimeout(connectTimer);
-    if (transfer.started) return; // resuming: the transfer view is already up
-    showView('transfer');
-    resetProgress();
-    showEncryptionBadge(true);
-    setTransferInfo(`Sending ${label} · ${formatSize(totalBytes)}`);
-    showFileList(files);
+/* ── Sender: room and receivers ───────────────────────────── */
+function createRoom() {
+  errorBox = 'create-error';
+  setHidden(errorBox, true);
+  send({
+    type: 'create',
+    password: $('create-password').value || undefined,
+    multi: $('create-multi').checked,
   });
+}
 
-  const sending = sendFiles(files, channels, {
-    transferId: transfer.id,
-    key: transfer.key,
-    maxMessageSize: () => s.conns[0].maxMessageSize,
-    signal: s.abort.signal,
-    paused: !!pausedAt,
-    onPause: showPaused,
-    onStart: (bytesHeld, setPaused) => {
-      sendPause = setPaused;
-      startTransfer(bytesHeld);
-      setTransferInfo(`Sending ${label} · ${formatSize(totalBytes)}`);
-      if (transfer.started) return;
-      transfer.started = true;
-      wsSend({
-        type: 'transfer-start',
-        fileName: files.length === 1 ? files[0].name : `${files.length} files`,
-        fileSize: totalBytes,
-        fileCount: files.length,
-      });
-    },
-    onFileStart: (idx) => updateFileStatus(idx, 'sending'),
-    onFileComplete: (idx) => updateFileStatus(idx, 'done'),
-    onProgress: (bytes) => showTransferProgress(bytes, totalBytes),
-  });
+function showRoom(hasPassword) {
+  const link = `${location.origin}/#${room.code}`;
+  setText('room-code', room.code);
+  setText('room-link', link);
+  setHidden('password-badge', !hasPassword);
+  generateQR(link, $('qr'));
 
-  s.conns.forEach(async (conn, i) => {
+  const text = `I'm sending you files. Open this link to receive them${hasPassword ? ' (ask me for the password)' : ''}:`;
+  $('btn-whatsapp').href = `https://wa.me/?text=${encodeURIComponent(`${text} ${link}`)}`;
+
+  $('btn-copy').onclick = async () => {
     try {
-      wsSend({ type: 'offer', sdp: await conn.createOffer(), session: s.id, conn: i });
-    } catch (err) {
-      if (i === 0) s.abort.abort(err);
+      await navigator.clipboard.writeText(link);
+      setText('btn-copy', 'Copied');
+    } catch {
+      setText('btn-copy', 'Copy failed');
     }
-  });
+    setTimeout(() => setText('btn-copy', 'Copy link'), 2000);
+  };
+  $('btn-share').hidden = !navigator.share;
+  $('btn-share').onclick = () =>
+    navigator.share({ title: 'Synapse', text, url: link }).catch(() => { /* dismissed */ });
 
-  try {
-    await sending;
-    if (session !== s) return;
-    endTransfer('done');
-    closeSession();
-    outgoing = null;
+  showSenderWaiting();
+}
 
-    const durationMs = Math.max(1, Date.now() - transferStart);
-    wsSend({
-      type: 'transfer-complete',
-      chunks: 0,
-      durationMs,
-      speedBps: Math.round((totalBytes / durationMs) * 1000),
-      fileCount: files.length,
-      totalBytes,
+/** Before sending: show the code until someone joins, then ask for files if none are chosen yet. */
+function showSenderWaiting() {
+  const online = [...receivers.values()].filter((r) => r.online).length;
+  setText('queued-info', batch
+    ? `Ready to send: ${countFiles(batch.files.length)} · ${formatSize(batch.total)}`
+    : 'You can drop files here now, or pick them once someone joins.');
+  setText('peers-title', online > 1 ? `${online} receivers connected` : 'Receiver connected');
+  setText('peers-hint', room?.multi ? `Others can still join with the code ${room.code}` : '');
+  showView(online && !batch ? 'send-file' : 'send-wait');
+}
+
+function setReceiverOnline(id, online) {
+  let receiver = receivers.get(id);
+  if (!receiver) {
+    receiver = { name: `Receiver ${++receiverCount}`, online, outbound: null };
+    receivers.set(id, receiver);
+  }
+  receiver.online = online;
+  if (!batch) showSenderWaiting();
+  else if (online) sendTo(id);
+}
+
+function removeReceiver(id, reason) {
+  const receiver = receivers.get(id);
+  if (!receiver) return;
+  receiver.online = false;
+  const { outbound } = receiver;
+  if (!outbound) {
+    receivers.delete(id);
+    if (!batch) showSenderWaiting();
+    return;
+  }
+  // If only the server lost sight of them, a running transfer carries on.
+  if (reason === 'timeout' && outbound.state === 'active') return;
+  outbound.fail(new Error(reason === 'cancelled'
+    ? 'The receiver cancelled the transfer'
+    : 'The receiver left. They can join again with the same link while this page is open.'));
+}
+
+/* ── Sender: transfers ────────────────────────────────────── */
+/** items: [{ file, path }] */
+function chooseFiles(items) {
+  if (!items.length || batch) return;
+  batch = {
+    files: items.map((i) => i.file),
+    paths: items.map((i) => i.path),
+    total: items.reduce((sum, i) => sum + i.file.size, 0),
+  };
+  if (!room) { createRoom(); return; }
+  const online = [...receivers].filter(([, r]) => r.online);
+  if (online.length) online.forEach(([id]) => sendTo(id));
+  else showSenderWaiting();
+}
+
+function sendTo(id) {
+  const receiver = receivers.get(id);
+  if (!receiver.outbound) {
+    // A receiver who left and rejoined is a new entry; drop the old, finished one.
+    if (!room?.multi) {
+      for (const [otherId, other] of receivers) if (otherId !== id && !other.online) receivers.delete(otherId);
+    }
+    receiver.outbound = new Outbound({
+      batch,
+      lanes: room?.multi ? LANES_MULTI : LANES,
+      send: (msg) => send({ ...msg, peer: id }),
+      onFile: (index, status) => { if (!room?.multi) setFileStatus(index, status); },
+      onChange: renderSending,
+      onDropped: reconnectSoon,
     });
-    showView('done');
-    document.getElementById('done-message').textContent =
-      `Sent ${label} (${formatSize(totalBytes)}) in ${formatDuration(durationMs)}`;
-  } catch (err) {
-    if (session !== s) return; // replaced by a newer attempt
-    if (transfer.started && err instanceof ConnectionLostError) reconnectTransfer();
-    else failSending(err);
-  } finally {
-    clearTimeout(connectTimer);
+    setFileStatus = showList('file-list', room?.multi ? [] : batch.files.map((f, i) => (
+      { name: batch.paths[i], detail: formatSize(f.size), status: 'queued' })));
+    showRoute(null);
+    showView('transfer');
   }
+  receiver.outbound.peerOnline();
 }
 
-function failSending(err) {
-  console.error('[send]', err);
-  endTransfer('idle');
-  outgoing = null;
-  // Give the message telling the receiver why a moment to get out.
-  const ended = session;
-  session = null;
-  setTimeout(() => ended?.conns.forEach((c) => c.close()), 1000);
-  wsSend({ type: 'transfer-failed', reason: err.message });
-  showError(`Transfer failed: ${err.message}`);
-}
+const OUTBOUND_INFO = {
+  waiting: 'Connecting…',
+  connecting: 'Connecting…',
+  offered: 'Waiting for the receiver to accept…',
+  reconnecting: 'Connection lost — reconnecting, progress is saved…',
+};
 
-/* ── Receiver flow ────────────────────────────────────────── */
-async function handleOffer(msg) {
-  if (session?.id !== msg.session) {
-    clearTimeout(reconnectTimer);
-    openSession(msg.session);
-    receiver ??= openReceiver();
-    receiver.attach();
+function renderSending() {
+  const all = [...receivers.values()].filter((r) => r.outbound);
+  if (!all.length || !batch) return;
+  if (all.every((r) => r.outbound.finished)) { finishSending(all); return; }
+
+  const running = all.filter((r) => !r.outbound.finished);
+  const active = running.filter((r) => r.outbound.state === 'active');
+  const label = `${countFiles(batch.files.length)} · ${formatSize(batch.total)}`;
+
+  if (!room?.multi && all.length === 1) {
+    const { outbound } = all[0];
+    showProgress({
+      info: OUTBOUND_INFO[outbound.state] || `Sending ${label}`,
+      bytes: outbound.bytes,
+      total: outbound.total,
+      status: describeSpeed(outbound),
+      paused: outbound.paused,
+      canPause: outbound.state === 'active',
+    });
+    showRoute(outbound.route);
+    return;
   }
-  const s = session;
-  const isControl = msg.conn === 0;
-  const conn = addConnection(s, msg.conn);
-  let channel = null;
 
-  const lost = () => {
-    if (session !== s) return;
-    if (phase === 'active' || phase === 'reconnecting') reconnectTransfer();
-    else if (phase === 'idle') {
-      receiver?.fail(new Error('Connection to sender lost'));
-    }
-  };
-  conn.onChannel = (ch) => {
-    channel = ch;
-    ch.addEventListener('close', lost);
-    receiver.addChannel(ch, isControl);
-  };
-  conn.onFailed = () => {
-    if (isControl || channel?.readyState === 'open') lost();
-  };
-  await conn.acceptOffer(msg.sdp);
-  wsSend({ type: 'answer', sdp: conn.localDescription, session: s.id, conn: msg.conn });
+  // Failed receivers are left out of the totals, or the bar could never fill up.
+  const counted = all.filter((r) => r.outbound.state !== 'failed');
+  const paused = active.length > 0 && active.every((r) => r.outbound.paused);
+  const speed = active.reduce((sum, r) => sum + r.outbound.speed, 0);
+  showProgress({
+    info: `Sending ${label} to ${counted.length} receiver${counted.length === 1 ? '' : 's'}`
+      + (room ? ` · others can join with ${room.code}` : ''),
+    bytes: counted.reduce((sum, r) => sum + r.outbound.bytes, 0),
+    total: batch.total * counted.length,
+    status: describeSpeed({ paused, speed, timeLeft: null }),
+    paused,
+    canPause: active.length > 0,
+  });
+  showList('peer-list', all.map(({ name, outbound: o }) => ({
+    name,
+    detail: o.state === 'active'
+      ? `${Math.floor((o.bytes / (o.total || 1)) * 100)}% ${describeSpeed(o)}`.trim()
+      : { done: '', failed: o.error?.message, offered: 'waiting to accept', reconnecting: 'reconnecting' }[o.state] ?? 'connecting',
+    status: o.state === 'done' || o.state === 'failed' ? o.state : '',
+  })));
 }
 
-function openReceiver() {
-  const self = createReceiver({
-    onStart: (files, bytesHeld) => {
-      if (receiver !== self) return;
-      const resumed = phase === 'reconnecting' || phase === 'active';
-      sendPause = self.setPaused;
-      startTransfer(bytesHeld);
-      if (!resumed) {
-        showView('transfer');
-        resetProgress();
-        showEncryptionBadge(true);
-      }
-      const size = formatSize(files.reduce((sum, f) => sum + f.size, 0));
-      setTransferInfo(files.length === 1
-        ? `Receiving: ${files[0].name} (${size})`
-        : `Receiving ${files.length} files · ${size}`);
-    },
-    onPause: showPaused,
-    onProgress: showTransferProgress,
-    onComplete: (fileCount, totalSize) => {
-      if (receiver !== self) return;
-      endTransfer('done');
+function finishSending(all) {
+  const done = all.filter((r) => r.outbound.state === 'done');
+  const label = `${countFiles(batch.files.length)} (${formatSize(batch.total)})`;
+  if (!done.length) {
+    showMessage('Not sent', all.at(-1).outbound.error.message);
+    return;
+  }
+  const slowest = Math.max(...done.map((r) => r.outbound.durationMs));
+  setText('done-message', all.length === 1
+    ? `Sent ${label} in ${formatDuration(slowest)}`
+    : `Sent ${label} to ${done.length} of ${all.length} receivers`);
+  setText('done-hint', room?.multi && !room.closing ? `Others can still join with ${room.code} while this page is open.` : '');
+  setText('btn-new', 'New transfer');
+  showView('done');
+  // A single-receiver room has done its job; don't let the link be used again.
+  if (!room?.multi && !room?.closing) leaveRoom();
+}
+
+/* ── Receiver ─────────────────────────────────────────────── */
+function joinRoom() {
+  const code = $('join-code').value.trim();
+  if (!code) return;
+  errorBox = 'join-error';
+  setHidden(errorBox, true);
+  send({ type: 'join', code, password: $('join-password').value || undefined });
+}
+
+function newInbound() {
+  inbound = new Inbound({ send, onChange: renderReceiving, onDropped: reconnectSoon });
+}
+
+function senderGone(reason) {
+  if (!inbound || inbound.finished) return;
+  if (reason === 'timeout' && inbound.state === 'active') return; // still flowing directly
+  room = null;
+  inbound.fail(new Error(reason === 'cancelled' ? 'The sender cancelled the transfer' : 'The sender left'));
+}
+
+let shownState = null;
+
+function renderReceiving() {
+  const { state, files } = inbound;
+  const label = files.length === 1
+    ? `${files[0].name} (${formatSize(inbound.total)})`
+    : `${countFiles(files.length)} · ${formatSize(inbound.total)}`;
+
+  if (state !== shownState) {
+    shownState = state;
+    if (state === 'offered') {
+      setText('offer-info', `${countFiles(files.length)} · ${formatSize(inbound.total)}`);
+      showList('offer-list', files.map((f) => ({ name: f.path, detail: formatSize(f.size) })));
+      setHidden('btn-accept-folder', !canSaveToFolder());
+      showView('offer');
+    } else if (state === 'done') {
+      setText('done-message', `Received ${label} in ${formatDuration(inbound.durationMs)}`);
+      setText('done-hint', '');
+      setText('btn-new', 'Send your own files');
       showView('done');
-      document.getElementById('done-message').textContent =
-        `Received ${fileCount} file${fileCount > 1 ? 's' : ''} (${formatSize(totalSize)}) in ${formatDuration(Date.now() - transferStart)}`;
-    },
-    onError: (err) => {
-      if (receiver !== self) return;
-      console.error('[recv]', err);
-      receiver = null;
-      endTransfer('idle');
-      showError(`Receive failed: ${err.message}`);
-    },
-  });
-  return self;
-}
-
-function randomId() {
-  return Math.random().toString(36).slice(2);
-}
-
-/* ── UI event wiring ──────────────────────────────────────── */
-document.addEventListener('DOMContentLoaded', () => {
-  connect();
-
-  // Check URL hash for room code
-  const hash = location.hash.slice(1);
-  if (hash) {
-    document.getElementById('join-code').value = hash;
+    } else if (state === 'failed') {
+      showMessage('Not received', inbound.error.message);
+      leaveRoomSoon('cancelled');
+    } else if (currentView() !== 'transfer') {
+      showList('file-list', []);
+      showList('peer-list', []);
+      showRoute(null);
+      showView('transfer');
+    }
   }
+  if (currentView() !== 'transfer') return;
 
-  // Send button
-  document.getElementById('btn-send')?.addEventListener('click', () => {
-    const password = document.getElementById('create-password')?.value || '';
-    wsSend({ type: 'create', password: password || undefined });
-    role = 'sender';
+  const complete = inbound.bytes === inbound.total && state === 'active';
+  showProgress({
+    info: state === 'reconnecting' ? OUTBOUND_INFO.reconnecting
+      : state === 'active' ? `${complete ? 'Saving' : 'Receiving'} ${label}` : 'Starting…',
+    bytes: inbound.bytes,
+    total: inbound.total,
+    status: complete ? '' : describeSpeed(inbound),
+    paused: inbound.paused,
+    canPause: state === 'active' && !complete,
   });
+  showRoute(inbound.route);
+}
 
-  // Join button
-  document.getElementById('btn-join')?.addEventListener('click', () => {
-    const code = document.getElementById('join-code')?.value?.trim();
-    if (!code) return;
-    // Hide previous errors
-    const errEl = document.getElementById('join-error');
-    if (errEl) errEl.style.display = 'none';
+async function acceptOffer(options) {
+  const buttons = [$('btn-accept'), $('btn-accept-folder')];
+  buttons.forEach((b) => { b.disabled = true; }); // one save dialog at a time
+  try {
+    await inbound?.accept(options);
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
 
-    const password = document.getElementById('join-password')?.value || '';
-    wsSend({ type: 'join', code, password: password || undefined });
-    role = 'receiver';
-  });
+/* ── Both ─────────────────────────────────────────────────── */
+function transfers() {
+  if (inbound) return [inbound];
+  return [...receivers.values()].map((r) => r.outbound).filter((o) => o && !o.finished);
+}
 
-  // File picker (multi-file)
-  document.getElementById('file-input')?.addEventListener('change', async (e) => {
-    await startSending(e.target);
-  });
+function togglePause() {
+  const active = transfers().filter((t) => t.state === 'active');
+  const paused = !active.every((t) => t.paused);
+  active.forEach((t) => t.setPaused(paused));
+}
 
-  // Folder picker
-  document.getElementById('btn-folder')?.addEventListener('click', () => {
-    const input = document.getElementById('folder-input');
-    if (input) input.click();
-  });
-  document.getElementById('folder-input')?.addEventListener('change', async (e) => {
-    await startSending(e.target);
-  });
+function cancelTransfer() {
+  if (!confirm('Stop this transfer? What was sent so far will be discarded.')) return;
+  if (room) room.closing = true;
+  transfers().forEach((t) => t.cancel());
+  if (room?.role === 'sender') leaveRoomSoon('cancelled');
+}
 
-  // Pick file button
-  document.getElementById('btn-pick-file')?.addEventListener('click', () => {
-    document.getElementById('file-input')?.click();
-  });
+function startOver() {
+  leaveRoom();
+  batch = null;
+  inbound = null;
+  shownState = null;
+  receivers.clear();
+  receiverCount = 0;
+  $('join-code').value = '';
+  $('file-input').value = '';
+  $('folder-input').value = '';
+  showList('file-list', []);
+  showList('peer-list', []);
+  document.body.classList.remove('invited');
+  showView('pick');
+  history.replaceState(null, '', location.pathname);
+}
 
-  // Pause / resume
-  document.getElementById('btn-pause')?.addEventListener('click', () => {
-    const paused = !pausedAt;
-    showPaused(paused);
-    sendPause?.(paused);
-  });
+/* ── Wiring ───────────────────────────────────────────────── */
+function pickedFiles(input) {
+  return Array.from(input.files, (file) => ({ file, path: file.webkitRelativePath || file.name }));
+}
 
-  // New transfer
-  document.getElementById('btn-new')?.addEventListener('click', () => {
-    roomCode = null;
-    role = null;
-    resumeToken = null;
-    outgoing = null;
-    receiver = null;
-    endTransfer('idle');
-    closeSession();
-    connect(); // the old socket is still tied to the finished room
-    resetProgress();
-    hideFileList();
-    showView('pick');
-    location.hash = '';
-  });
+connect();
+loadIceServers();
+setInterval(loadIceServers, ICE_REFRESH_MS);
+// Keeps the room open, and a sleepy free host awake, for as long as this page is.
+setInterval(() => { if (room) send({ type: 'ping' }); }, PING_MS);
+// Closing or reloading the page can't be resumed, so don't keep the other side waiting.
+window.addEventListener('pagehide', (e) => { if (!e.persisted) leaveRoom(); });
+
+const invite = location.hash.slice(1);
+if (invite) {
+  $('join-code').value = invite;
+  document.body.classList.add('invited');
+}
+
+$('btn-send').addEventListener('click', createRoom);
+$('btn-join').addEventListener('click', joinRoom);
+$('btn-pick-file').addEventListener('click', () => $('file-input').click());
+$('btn-folder').addEventListener('click', () => $('folder-input').click());
+$('file-input').addEventListener('change', (e) => chooseFiles(pickedFiles(e.target)));
+$('folder-input').addEventListener('change', (e) => chooseFiles(pickedFiles(e.target)));
+$('btn-accept').addEventListener('click', () => acceptOffer());
+$('btn-accept-folder').addEventListener('click', () => acceptOffer({ toFolder: true }));
+$('btn-decline').addEventListener('click', () => inbound?.decline());
+$('btn-pause').addEventListener('click', togglePause);
+$('btn-cancel').addEventListener('click', cancelTransfer);
+$('btn-new').addEventListener('click', startOver);
+
+acceptDrops({
+  enabled: () => !batch && !document.body.classList.contains('invited') && ['pick', 'send-wait', 'send-file'].includes(currentView()),
+  onDrop: chooseFiles,
 });

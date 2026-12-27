@@ -1,115 +1,108 @@
+const $ = (id) => document.getElementById(id);
+
 /* ── View switching ───────────────────────────────────────── */
 export function showView(id) {
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  const el = document.getElementById(id);
-  if (el) el.classList.add('active');
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === id));
 }
 
-/* ── Progress ─────────────────────────────────────────────── */
-export function updateProgress(pct) {
-  const bar = document.getElementById('progress-bar');
-  const txt = document.getElementById('progress-text');
-  if (bar) bar.style.width = `${pct}%`;
-  if (txt) txt.textContent = `${pct}%`;
+export function currentView() {
+  return document.querySelector('.view.active')?.id;
 }
 
-export function resetProgress() {
-  updateProgress(0);
-  setTransferInfo('');
-  setSpeedInfo('');
-  hideFileList();
+export function setText(id, text) {
+  const el = $(id);
+  if (el && el.textContent !== text) el.textContent = text;
 }
 
-/* ── Transfer info labels ─────────────────────────────────── */
-export function setTransferInfo(text) {
-  const el = document.getElementById('transfer-info');
-  if (el) el.textContent = text;
+export function setHidden(id, hidden) {
+  $(id).hidden = hidden;
 }
 
-export function setSpeedInfo(text) {
-  const el = document.getElementById('speed-info');
-  if (el) el.textContent = text;
+export function showMessage(title, text) {
+  setText('error-title', title);
+  setText('error-message', text);
+  showView('error');
 }
 
-export function setStatusText(text) {
-  const el = document.getElementById('status-text');
-  if (el) el.textContent = text;
+/* ── Transfer view ────────────────────────────────────────── */
+export function showProgress({ info, bytes, total, status, paused, canPause }) {
+  const pct = total ? Math.floor((bytes / total) * 100) : 0;
+  setText('transfer-info', info);
+  setText('progress-text', `${pct}%`);
+  $('progress-bar').style.width = `${pct}%`;
+  setText('speed-info', status);
+  setText('btn-pause', paused ? 'Resume' : 'Pause');
+  $('btn-pause').disabled = !canPause;
 }
 
-/* ── Pause button ─────────────────────────────────────────── */
-export function setPauseButton({ enabled, paused }) {
-  const el = document.getElementById('btn-pause');
-  if (!el) return;
-  el.disabled = !enabled;
-  el.textContent = paused ? 'Resume' : 'Pause';
+/** "1.2 MB/s · 3m 20s left", or what's holding the transfer up. */
+export function describeSpeed({ paused, speed, timeLeft }) {
+  if (paused) return 'Paused';
+  if (!speed) return '';
+  return `${formatSize(speed)}/s${timeLeft == null ? '' : ` · ${formatDuration(timeLeft)} left`}`;
 }
 
-/* ── Multi-file list ──────────────────────────────────────── */
-export function showFileList(files) {
-  const container = document.getElementById('file-list');
-  if (!container) return;
+const ROUTES = {
+  local: 'Direct · same network',
+  internet: 'Direct · over the internet',
+  direct: 'Direct connection',
+  relay: 'Through an encrypted relay (slower)',
+};
 
-  container.innerHTML = '';
-  container.style.display = 'block';
+export function showRoute(route) {
+  setText('route-info', ROUTES[route] || '');
+}
 
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
+/* ── Lists ────────────────────────────────────────────────── */
+const MAX_ROWS = 200; // a folder can hold thousands of files
+
+/** rows: [{ name, detail, status? }]; returns a function to change one row's status. */
+export function showList(id, rows) {
+  const container = $(id);
+  container.replaceChildren(...rows.slice(0, MAX_ROWS).map(({ name, detail, status }) => {
     const row = document.createElement('div');
     row.className = 'file-row';
-    row.id = `file-row-${i}`;
-    row.innerHTML = `
-      <span class="file-name">${escapeHtml(f.name)}</span>
-      <span class="file-size">${formatSize(f.size)}</span>
-      <span class="file-status" id="file-status-${i}">queued</span>
-    `;
-    container.appendChild(row);
+    row.append(cell('file-name', name), cell('file-size', detail));
+    if (status !== undefined) row.append(cell(`file-status ${status}`, status));
+    return row;
+  }));
+  if (rows.length > MAX_ROWS) {
+    container.append(cell('file-row', `…and ${rows.length - MAX_ROWS} more`));
   }
-}
+  container.hidden = rows.length === 0;
 
-export function updateFileStatus(index, status) {
-  const el = document.getElementById(`file-status-${index}`);
-  if (el) {
+  return (index, status) => {
+    const el = container.children[index]?.querySelector('.file-status');
+    if (!el) return;
     el.textContent = status;
     el.className = `file-status ${status}`;
-  }
+  };
 }
 
-export function hideFileList() {
-  const container = document.getElementById('file-list');
-  if (container) {
-    container.innerHTML = '';
-    container.style.display = 'none';
-  }
-}
-
-/* ── Encryption badge ─────────────────────────────────────── */
-export function showEncryptionBadge(on) {
-  const el = document.getElementById('encryption-badge');
-  if (el) el.style.display = on ? 'inline-block' : 'none';
+function cell(className, text) {
+  const el = document.createElement('span');
+  el.className = className;
+  el.textContent = text;
+  el.title = text;
+  return el;
 }
 
 /* ── Formatters ───────────────────────────────────────────── */
 export function formatSize(bytes) {
-  if (bytes === 0) return '0 B';
+  if (bytes < 1) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return (bytes / 1024 ** i).toFixed(i > 0 ? 1 : 0) + ' ' + units[i];
-}
-
-export function formatSpeed(bps) {
-  return formatSize(bps) + '/s';
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return `${(bytes / 1024 ** i).toFixed(i > 0 ? 1 : 0)} ${units[i]}`;
 }
 
 export function formatDuration(ms) {
-  if (ms < 1000) return `${ms}ms`;
-  const s = Math.floor(ms / 1000);
+  const s = Math.max(1, Math.round(ms / 1000));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
-  return `${m}m ${s % 60}s`;
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+export function countFiles(n) {
+  return `${n} file${n === 1 ? '' : 's'}`;
 }

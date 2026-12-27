@@ -8,17 +8,20 @@
  * Lane 0 also carries the JSON control messages:
  *
  *   Sender → receiver
- *     { type: "files", files: [{ name, size }] }   — repeated for long lists
+ *     { type: "files", files: [{ name, path, size }] }   — repeated for long lists
  *     { type: "start", transferId, key: JWK }
  *     { type: "error", message }
  *     { type: "pause", paused }         — the current state, whenever it changes
+ *     { type: "cancel" }
  *   Receiver → sender
+ *     { type: "declined" }
  *     { type: "have", files: [[fileIndex, [[start, end], …]], …] }   — only when resuming
  *     { type: "ready", bytes }          — destinations are open, send what's missing
  *     { type: "ack", bytes }            — total bytes stored so far
  *     { type: "file-done", fileIndex }
  *     { type: "complete" }
  *     { type: "pause", paused }         — asks the sender to pause or continue
+ *     { type: "cancel" }
  *     { type: "error", message }
  *
  * Resuming: after a lost connection both sides set up new channels and run the
@@ -42,13 +45,15 @@ const LANE_BUFFER_MAX  = 1024 * 1024;
 const MAX_UNACKED      = 64 * 1024 * 1024;  // bounds receiver memory if its disk is slow
 const ACK_BYTES        = 1024 * 1024;
 const ACK_INTERVAL_MS  = 200;
-const FILES_PER_MSG    = 200;               // keeps the file list under the message size limit
-const PICKER_MIN_SIZE  = 100 * 1024 * 1024;
+const FILES_PER_MSG    = 100;               // keeps the file list under the message size limit
 
 // ── Sender ─────────────────────────────────────────────────────
 
 /** The peer connection dropped; the transfer itself can still be resumed. */
 export class ConnectionLostError extends Error {}
+
+/** Someone chose to stop: cancelled on either side, or declined by the receiver. */
+export class TransferStoppedError extends Error {}
 
 /**
  * Send files over the given channels. Resolves once the receiver has stored
@@ -57,6 +62,7 @@ export class ConnectionLostError extends Error {}
  * same transferId and key can continue the transfer.
  *
  * opts:
+ *   paths                   — relative path of each file, e.g. "photos/cat.jpg"
  *   transferId, key         — identify the transfer; the same on every attempt
  *   maxMessageSize()        — largest message the connection accepts
  *   signal                  — AbortSignal; aborting rejects with signal.reason
@@ -64,12 +70,13 @@ export class ConnectionLostError extends Error {}
  *   onStart(bytes, setPaused) — receiver is ready and already holds this many bytes;
  *                             setPaused(bool) pauses or continues from our side
  *   onPause(paused)         — the receiver paused or continued
+ *   onOffered()             — the receiver has been asked to accept
  *   onFileStart(index)
  *   onFileComplete(index)
  *   onProgress(bytes)       — total bytes confirmed by the receiver
  */
 export function sendFiles(files, channels, opts = {}) {
-  const { transferId, key, maxMessageSize, signal, onPause, onStart, onFileStart, onFileComplete, onProgress } = opts;
+  const { transferId, key, maxMessageSize, signal, onOffered, onPause, onStart, onFileStart, onFileComplete, onProgress } = opts;
   const ctrl = channels[0];
 
   return new Promise((resolve, reject) => {
@@ -92,7 +99,10 @@ export function sendFiles(files, channels, opts = {}) {
     const fail = (err) => {
       if (!finished && !(err instanceof ConnectionLostError)) {
         // Not recoverable: tell the receiver so it doesn't wait for us to return.
-        try { sendJson(ctrl, { type: 'error', message: `Sender: ${err.message}` }); } catch { /* channel gone */ }
+        const msg = err instanceof TransferStoppedError
+          ? { type: 'cancel' }
+          : { type: 'error', message: `Sender: ${err.message}` };
+        try { sendJson(ctrl, msg); } catch { /* channel gone */ }
       }
       finish(reject, err);
     };
@@ -176,16 +186,19 @@ export function sendFiles(files, channels, opts = {}) {
       else if (msg.type === 'pause') { setPaused(msg.paused === true); onPause?.(paused); }
       else if (msg.type === 'file-done') onFileComplete?.(msg.fileIndex);
       else if (msg.type === 'complete') finish(resolve);
-      else if (msg.type === 'error') fail(new Error(msg.message));
+      else if (msg.type === 'declined') finish(reject, new TransferStoppedError('The receiver declined the files'));
+      else if (msg.type === 'cancel') finish(reject, new TransferStoppedError('The receiver cancelled the transfer'));
+      else if (msg.type === 'error') finish(reject, new Error(msg.message));
     };
 
     ctrl.addEventListener('open', async () => {
       try {
-        const list = files.map((f) => ({ name: f.name, size: f.size }));
+        const list = files.map((f, i) => ({ name: f.name, path: opts.paths?.[i] || f.name, size: f.size }));
         for (let i = 0; i < list.length; i += FILES_PER_MSG) {
           sendJson(ctrl, { type: 'files', files: list.slice(i, i + FILES_PER_MSG) });
         }
         sendJson(ctrl, { type: 'start', transferId, key: await exportKey(key) });
+        onOffered?.();
       } catch (err) { fail(err); }
     }, { once: true });
   });
@@ -235,37 +248,45 @@ function chunkSource(files, have, getChunkSize, onFileStart) {
  * business; fail(err) gives up and discards what was received.
  *
  * opts:
- *   onStart(files, bytes)          — [{ name, size }], bytes already held (> 0 when resuming)
+ *   onOffer(files)                 — asks the user; resolves to a storage (see storage.js),
+ *                                    or null to decline
+ *   onStart(files, bytes)          — [{ name, path, size }], bytes already held (> 0 when resuming)
  *   onProgress(received, total)    — bytes across all files
  *   onComplete(fileCount, totalSize)
  *   onPause(paused)                — the sender's current pause state
  *   onError(err)
  */
 export function createReceiver(opts = {}) {
-  const { onStart, onProgress, onComplete, onPause, onError } = opts;
+  const { onOffer, onStart, onProgress, onComplete, onPause, onError } = opts;
 
   let ctrl = null;
   let incoming = [];    // file list announced on the current control channel
   let transferId = null;
   let key = null;
-  let sinksOpen = null; // Promise
+  let accepted = null;  // Promise<boolean>
+  let storage = null;
   let failed = false;
   let completed = false;
-  let files = [];       // { name, size, ranges, received, done, sink }
+  let files = [];       // { name, path, size, ranges, received, done, sink }
   let total = 0;
   let stored = 0;
   let filesDone = 0;
   let ackedBytes = 0;
   let ackedAt = 0;
+  let ackTimer = null;
 
   // Dropping messages while disconnected is fine: a resume resends the full state.
   const tell = (msg) => { if (ctrl?.readyState === 'open') sendJson(ctrl, msg); };
 
-  function fail(err) {
+  function fail(err, { byPeer = false } = {}) {
     if (failed || completed) return;
     failed = true;
     for (const f of files) if (!f.done) f.sink?.abort();
-    tell({ type: 'error', message: `Receiver: ${err.message}` });
+    if (!byPeer) {
+      tell(err instanceof TransferStoppedError
+        ? { type: 'cancel' }
+        : { type: 'error', message: `Receiver: ${err.message}` });
+    }
     onError?.(err);
   }
 
@@ -277,13 +298,18 @@ export function createReceiver(opts = {}) {
       stored = filesDone = ackedBytes = 0;
       completed = false;
       total = files.reduce((sum, f) => sum + f.size, 0);
-      sinksOpen = (async () => {
+      accepted = (async () => {
+        if (!files.every((f) => Number.isSafeInteger(f.size) && f.size >= 0)) throw new Error('Invalid file list');
         key = await importKey(msg.key);
-        for (const f of files) f.sink = await openSink(f);
+        storage = await onOffer(files);
+        if (!storage || failed) return false;
+        files.forEach((f, i) => { f.sink = storage.open(i); });
+        return true;
       })();
     }
-    await sinksOpen;
+    const isAccepted = await accepted;
     if (failed || ctrl !== channel) return; // superseded by a newer connection
+    if (!isAccepted) { tell({ type: 'declined' }); return; }
 
     // `ranges` includes chunks still being written, so nothing is ever sent twice.
     const held = files.flatMap((f, i) => (f.ranges.length ? [[i, f.ranges]] : []));
@@ -299,7 +325,7 @@ export function createReceiver(opts = {}) {
     for (let i = 0; i < files.length; i++) {
       if (files[i].size === 0) await completeFile(i);
     }
-    if (files.length === 0) completeAll();
+    if (files.length === 0) await completeAll();
   }
 
   async function onChunk(message) {
@@ -322,14 +348,20 @@ export function createReceiver(opts = {}) {
     file.received += data.byteLength;
     stored += data.byteLength;
 
-    const now = performance.now();
-    if (stored - ackedBytes >= ACK_BYTES || now - ackedAt >= ACK_INTERVAL_MS || stored === total) {
-      ackedBytes = stored;
-      ackedAt = now;
-      tell({ type: 'ack', bytes: stored });
-      onProgress?.(stored, total);
-    }
+    const due = performance.now() - ackedAt >= ACK_INTERVAL_MS;
+    if (stored - ackedBytes >= ACK_BYTES || due || stored === total) acknowledge();
+    else ackTimer ??= setTimeout(acknowledge, ACK_INTERVAL_MS); // nothing may follow, e.g. when paused
     if (file.received === file.size) await completeFile(fileIndex);
+  }
+
+  function acknowledge() {
+    clearTimeout(ackTimer);
+    ackTimer = null;
+    if (failed || completed) return;
+    ackedBytes = stored;
+    ackedAt = performance.now();
+    tell({ type: 'ack', bytes: stored });
+    onProgress?.(stored, total);
   }
 
   async function completeFile(fileIndex) {
@@ -340,10 +372,12 @@ export function createReceiver(opts = {}) {
     if (failed) return;
     file.done = true;
     tell({ type: 'file-done', fileIndex });
-    if (++filesDone === files.length) completeAll();
+    if (++filesDone === files.length) await completeAll();
   }
 
-  function completeAll() {
+  async function completeAll() {
+    await storage.finish();
+    if (failed) return;
     completed = true;
     tell({ type: 'complete' });
     onComplete?.(files.length, total);
@@ -363,14 +397,16 @@ export function createReceiver(opts = {}) {
       const msg = JSON.parse(e.data);
       if (msg.type === 'files') {
         for (const f of msg.files) {
-          incoming.push({ name: f.name, size: f.size, ranges: [], received: 0, closing: false, done: false, sink: null });
+          incoming.push({ name: String(f.name), path: String(f.path || f.name), size: f.size, ranges: [], received: 0, closing: false, done: false, sink: null });
         }
       } else if (msg.type === 'start') {
         start(msg, incoming, channel).catch(fail);
       } else if (msg.type === 'pause') {
         onPause?.(msg.paused === true);
       } else if (msg.type === 'error') {
-        fail(new Error(msg.message));
+        fail(new Error(msg.message), { byPeer: true });
+      } else if (msg.type === 'cancel') {
+        fail(new TransferStoppedError('The sender cancelled the transfer'), { byPeer: true });
       }
     };
   }
@@ -379,56 +415,6 @@ export function createReceiver(opts = {}) {
   const setPaused = (paused) => tell({ type: 'pause', paused });
 
   return { attach, addChannel, setPaused, fail };
-}
-
-/** Stream big files straight to disk when the browser allows it, else collect Blobs. */
-async function openSink(file) {
-  // The save dialog is only permitted shortly after a user click.
-  if (file.size > PICKER_MIN_SIZE && window.showSaveFilePicker && navigator.userActivation?.isActive) {
-    try {
-      const handle = await window.showSaveFilePicker({ suggestedName: file.name });
-      const writer = await handle.createWritable();
-      return {
-        write: (position, data) => writer.write({ type: 'write', position, data }),
-        close: () => writer.close(),
-        abort: () => { writer.abort().catch(() => {}); },
-      };
-    } catch { /* dismissed or unavailable — use Blobs */ }
-  }
-  return blobSink(file);
-}
-
-/**
- * Turns each finished block into a Blob. The browser can move Blobs out to
- * disk, so a multi-GB file doesn't have to fit in this tab's memory.
- */
-function blobSink(file) {
-  let blobs = [];
-  const pending = new Map(); // block index → { parts, bytes }
-
-  return {
-    write(offset, data) {
-      const index = Math.floor(offset / BLOCK_SIZE);
-      const blockSize = Math.min(BLOCK_SIZE, file.size - index * BLOCK_SIZE);
-      const block = pending.get(index) || { parts: [], bytes: 0 };
-      pending.set(index, block);
-      block.parts.push({ offset, data });
-      block.bytes += data.byteLength;
-      if (block.bytes === blockSize) {
-        block.parts.sort((a, b) => a.offset - b.offset);
-        blobs[index] = new Blob(block.parts.map((p) => p.data));
-        pending.delete(index);
-      }
-    },
-    close() {
-      triggerDownload(new Blob(blobs), file.name || 'download');
-      blobs = [];
-    },
-    abort() {
-      blobs = [];
-      pending.clear();
-    },
-  };
 }
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -459,15 +445,4 @@ function makeHeader(fileIndex, offset) {
   view.setUint32(0, fileIndex);
   view.setFloat64(4, offset);
   return header;
-}
-
-function triggerDownload(blob, name) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  // Multi-GB blobs take a while to copy out; revoking early can cut the download short.
-  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 60_000);
 }

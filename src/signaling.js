@@ -1,42 +1,43 @@
 import { WebSocketServer } from 'ws';
+import { send, isOnline } from './rooms.js';
 
 /**
  * WebSocket signaling server.
  *
- * Protocol (all messages are JSON):
+ * Protocol (all messages are JSON). `peer` identifies a receiver; the sender
+ * names the receiver it means, and the server fills it in on the way back.
  *
  *   Client → Server:
- *     { type: "create", password? }                → create a room (optionally password-protected)
- *     { type: "join", code, password? }             → join an existing room
- *     { type: "offer", sdp }                        → forward SDP offer to peer
- *     { type: "answer", sdp }                       → forward SDP answer to peer
- *     { type: "ice-candidate", candidate }           → forward ICE candidate to peer
- *     { type: "transfer-start", fileName, fileSize, fileCount }
- *     { type: "transfer-complete", chunks, durationMs, speedBps, fileCount, totalBytes }
- *     { type: "transfer-failed", reason }
- *     { type: "ping" }                               → keep the room (and host) alive during a transfer
- *     { type: "resume", code, token }               → reclaim our seat after a dropped connection
+ *     { type: "create", password?, multi? }          → create a room (multi: several receivers)
+ *     { type: "join", code, password? }              → join an existing room
+ *     { type: "resume", code, token }                → reclaim our seat after a dropped connection
+ *     { type: "leave", reason? }                     → leave for good; ends the room if we're the sender
+ *     { type: "ping" }                               → keep the room (and host) alive
+ *     { type: "offer" | "answer" | "ice-candidate", peer, … }   → forwarded to the peer
+ *     { type: "transfer-start", peer, fileSize, fileCount }
+ *     { type: "transfer-complete", peer, chunks, durationMs, speedBps, fileCount, totalBytes }
+ *     { type: "transfer-failed", peer }
  *
  *   Server → Client:
- *     { type: "room-created", code, token, hasPassword }
+ *     { type: "room-created", code, token, hasPassword, multi }
  *     { type: "room-joined", code, token }
- *     { type: "room-resumed", peerOnline }
+ *     { type: "room-resumed", peers: [{ id, online }] }
  *     { type: "resume-failed" }
- *     { type: "peer-joined" }
- *     { type: "peer-left", resumable }
- *     { type: "peer-resumed" }
- *     { type: "offer", sdp }
- *     { type: "answer", sdp }
- *     { type: "ice-candidate", candidate }
+ *     { type: "peer-joined", peer }
+ *     { type: "peer-left", peer }                    → connection dropped, may come back
+ *     { type: "peer-resumed", peer }
+ *     { type: "peer-gone", peer, reason }            → won't come back
+ *     { type: "offer" | "answer" | "ice-candidate", peer, … }
  *     { type: "error", message }
  *     { type: "room-expired" }
  */
 export function createSignaling(httpServer, rooms, db) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
+  // Deliberately no file names or IP addresses: the site promises not to record them.
   const insertTransfer = db.prepare(`
-    INSERT INTO transfers (room_code, file_name, file_size, file_count, sender_ip, receiver_ip, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'started')
+    INSERT INTO transfers (room_code, file_name, file_size, file_count, status)
+    VALUES (?, '', ?, ?, 'started')
   `);
 
   const completeTransfer = db.prepare(`
@@ -50,159 +51,145 @@ export function createSignaling(httpServer, rooms, db) {
     UPDATE transfers SET status = 'failed' WHERE id = ?
   `);
 
+  const markFailed = (id) => {
+    try { failTransfer.run(id); } catch { /* the log is not essential */ }
+  };
+
+  rooms.onDestroy = (room) => room.transfers.forEach(markFailed);
+
   wss.on('connection', (ws, req) => {
     const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim()
              || req.socket.remoteAddress
              || 'unknown';
 
-    let myRoom = null;
-    let myRole = null;
+    let room = null;
+    let seat = null;
+
+    const sitDown = (newRoom, newSeat) => {
+      room = newRoom;
+      seat = newSeat;
+      // After a network change the old socket can look alive for minutes; replace it.
+      const oldSocket = seat.ws;
+      seat.ws = ws;
+      oldSocket?.close();
+    };
 
     ws.on('message', (raw) => {
       let msg;
-      try { msg = JSON.parse(raw); } catch { return send(ws, { type: 'error', message: 'Invalid JSON' }); }
+      try { msg = JSON.parse(raw); } catch { /* handled below */ }
+      if (!msg || typeof msg !== 'object') return send(ws, { type: 'error', message: 'Invalid JSON' });
+
+      if (seat) {
+        if (seat.ws !== ws || !rooms.get(room.code)) return; // replaced, or the room is gone
+      } else if (!['create', 'join', 'resume', 'ping', 'leave'].includes(msg.type)) {
+        return send(ws, { type: 'error', message: 'Not in a room' });
+      }
+      if (seat && ['create', 'join', 'resume'].includes(msg.type)) {
+        return send(ws, { type: 'error', message: 'Already in a room' });
+      }
+
+      // The receiver a sender's message is about
+      const target = seat?.role === 'sender' ? room.receivers.get(msg.peer) : null;
 
       switch (msg.type) {
 
-        // ── Create room ──────────────────────────────────────────
         case 'create': {
-          if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
-          const result = rooms.create(ip, msg.password || null);
+          const result = rooms.create(ip, msg.password || null, msg.multi === true);
           if (result.error) return send(ws, { type: 'error', message: result.error });
-
-          myRoom = result.code;
-          myRole = 'sender';
-          const room = rooms.get(myRoom);
-          room.sender = ws;
-          send(ws, { type: 'room-created', code: myRoom, token: rooms.issueToken(room, myRole), hasPassword: !!msg.password });
+          sitDown(result.room, result.room.sender);
+          send(ws, {
+            type: 'room-created',
+            code: room.code,
+            token: seat.token,
+            hasPassword: !!room.passwordHash,
+            multi: room.maxReceivers > 1,
+          });
           break;
         }
 
-        // ── Join room ────────────────────────────────────────────
         case 'join': {
-          if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
-          const code = (msg.code || '').toUpperCase().trim();
-          const result = rooms.join(code, msg.password || null);
+          const result = rooms.join(msg.code, msg.password || null);
           if (result.error) return send(ws, { type: 'error', message: result.error });
-
-          const room = result.room;
-          myRoom = code;
-          myRole = 'receiver';
-          room.receiver = ws;
-          room.resuming = false;
-          room.transferring = false; // a newcomer has nothing to resume
-          send(ws, { type: 'room-joined', code, token: rooms.issueToken(room, myRole) });
-
-          if (room.sender?.readyState === 1) {
-            send(room.sender, { type: 'peer-joined' });
-          }
+          sitDown(result.room, result.seat);
+          send(ws, { type: 'room-joined', code: room.code, token: seat.token });
+          send(room.sender.ws, { type: 'peer-joined', peer: seat.id });
           break;
         }
 
-        // ── Resume — reclaim a seat in an existing room ──────────
         case 'resume': {
-          if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
-          const code = String(msg.code || '').toUpperCase().trim();
-          const result = rooms.resume(code, msg.token);
+          const result = rooms.resume(msg.code, msg.token);
           if (!result) return send(ws, { type: 'resume-failed' });
-
-          const { room, role } = result;
-          // After a network change the old socket can look alive for minutes; replace it.
-          const oldSocket = room[role];
-          room[role] = ws;
-          myRoom = code;
-          myRole = role;
-          oldSocket?.close();
-
-          const peer = role === 'sender' ? room.receiver : room.sender;
-          const peerOnline = peer?.readyState === 1;
-          send(ws, { type: 'room-resumed', peerOnline });
-          if (peerOnline) send(peer, { type: 'peer-resumed' });
+          sitDown(result.room, result.seat);
+          const others = seat.role === 'sender' ? [...room.receivers.values()] : [room.sender];
+          send(ws, {
+            type: 'room-resumed',
+            peers: others.map((s) => ({ id: s.id, online: isOnline(s) })),
+          });
+          rooms.notifyOthers(room, seat, { type: 'peer-resumed', peer: seat.id });
           break;
         }
+
+        case 'leave': {
+          if (!seat) return;
+          const leaving = seat;
+          leaving.ws = null;
+          seat = null;
+          rooms.removeSeat(room, leaving, msg.reason === 'cancelled' ? 'cancelled' : 'left');
+          break;
+        }
+
+        case 'ping': // rooms.get() above already refreshed lastActivity
+          break;
 
         // ── WebRTC signaling relay ───────────────────────────────
         case 'offer':
         case 'answer':
         case 'ice-candidate': {
-          const room = myRoom && rooms.get(myRoom);
-          if (!room) return send(ws, { type: 'error', message: 'Not in a room' });
-
-          const peer = myRole === 'sender' ? room.receiver : room.sender;
-          if (peer?.readyState === 1) send(peer, msg);
+          const to = seat.role === 'sender' ? target : room.sender;
+          const peer = seat.role === 'sender' ? msg.peer : seat.id;
+          if (to) send(to.ws, { ...msg, peer });
           break;
         }
 
-        // ── Keep-alive — rooms.get() refreshes lastActivity ──────
-        case 'ping':
-          if (myRoom) rooms.get(myRoom);
-          break;
-
-        // ── Transfer lifecycle ───────────────────────────────────
+        // ── Transfer log (reported by the sender, one per receiver) ──
         case 'transfer-start': {
-          const room = myRoom && rooms.get(myRoom);
-          if (!room) return;
-          room.transferring = true;
+          if (!target) return;
           try {
-            const info = insertTransfer.run(
-              myRoom,
-              msg.fileName || 'batch',
-              msg.fileSize || 0,
-              msg.fileCount || 1,
-              ip,
-              myRole === 'sender' ? null : ip
-            );
-            room.transferId = info.lastInsertRowid;
+            room.transfers.set(target.id, insertTransfer.run(
+              room.code, number(msg.fileSize), number(msg.fileCount) || 1).lastInsertRowid);
           } catch { /* log silently */ }
           break;
         }
 
         case 'transfer-complete': {
-          const room = myRoom && rooms.get(myRoom);
-          if (room) room.transferring = false;
-          if (!room?.transferId) return;
+          const id = seat.role === 'sender' && room.transfers.get(msg.peer);
+          if (!id) return;
           try {
             completeTransfer.run(
-              msg.chunks || 0,
-              msg.durationMs || 0,
-              msg.speedBps || 0,
-              msg.fileCount || null,
-              msg.totalBytes || null,
-              room.transferId
-            );
+              number(msg.chunks), number(msg.durationMs), number(msg.speedBps),
+              number(msg.fileCount) || null, number(msg.totalBytes) || null, id);
           } catch { /* log silently */ }
-          room.transferId = null;
+          room.transfers.delete(msg.peer);
           break;
         }
 
         case 'transfer-failed': {
-          const room = myRoom && rooms.get(myRoom);
-          if (room) room.transferring = false;
-          if (!room?.transferId) return;
-          try { failTransfer.run(room.transferId); } catch { /* */ }
-          room.transferId = null;
+          const id = seat.role === 'sender' && room.transfers.get(msg.peer);
+          if (!id) return;
+          markFailed(id);
+          room.transfers.delete(msg.peer);
           break;
         }
 
         default:
-          send(ws, { type: 'error', message: `Unknown message type: ${msg.type}` });
+          send(ws, { type: 'error', message: 'Unknown message type' });
       }
     });
 
     ws.on('close', () => {
-      if (!myRoom) return;
-      const room = rooms.get(myRoom);
-      if (room?.[myRole] !== ws) return; // gone, or this seat was already reclaimed
-
-      const peer = myRole === 'sender' ? room.receiver : room.sender;
-
-      // Use resume-aware disconnect
-      rooms.peerDisconnected(myRoom, myRole);
-
-      // Tell remaining peer (with resumable flag)
-      if (peer?.readyState === 1) {
-        send(peer, { type: 'peer-left', resumable: true });
-      }
+      // Ignore if the room is gone or this seat was already reclaimed or given up
+      if (!seat || seat.ws !== ws || rooms.rooms.get(room.code) !== room) return;
+      rooms.holdSeat(room, seat);
     });
 
     ws.on('error', () => {});
@@ -211,6 +198,7 @@ export function createSignaling(httpServer, rooms, db) {
   return wss;
 }
 
-function send(ws, data) {
-  if (ws.readyState === 1) ws.send(JSON.stringify(data));
+function number(value) {
+  const n = Math.round(Number(value));
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
   <title>Synapse — Admin</title>
   <link rel="stylesheet" href="css/style.css">
   <style>
@@ -47,13 +48,13 @@
 
       <div class="card">
         <h2>active rooms</h2>
-        <table><thead><tr><th>code</th><th>sender</th><th>receiver</th><th>password</th><th>age</th><th></th></tr></thead>
+        <table><thead><tr><th>code</th><th>sender</th><th>receivers</th><th>password</th><th>age</th><th></th></tr></thead>
         <tbody id="rooms-body"></tbody></table>
       </div>
 
       <div class="card">
         <h2>recent transfers</h2>
-        <table><thead><tr><th>id</th><th>file</th><th>size</th><th>status</th><th>speed</th><th>time</th></tr></thead>
+        <table><thead><tr><th>id</th><th>files</th><th>size</th><th>status</th><th>speed</th><th>time</th></tr></thead>
         <tbody id="transfers-body"></tbody></table>
       </div>
     </div>
@@ -109,7 +110,7 @@
         body.innerHTML = list.map(r => `<tr>
           <td>${r.code}</td>
           <td>${r.hasSender ? '●' : '○'}</td>
-          <td>${r.hasReceiver ? '●' : '○'}</td>
+          <td>${Number(r.receivers) || 0}</td>
           <td>${r.hasPassword ? '🔒' : '—'}</td>
           <td>${ago(r.createdAt)}</td>
           <td><button class="btn btn-sm btn-alt" onclick="killRoom('${r.code}')">close</button></td>
@@ -124,7 +125,7 @@
         if (!list.length) { body.innerHTML = '<tr><td colspan="6" style="color:var(--text-dim)">no transfers yet</td></tr>'; return; }
         body.innerHTML = list.map(t => `<tr>
           <td>${t.id}</td>
-          <td style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.file_name}</td>
+          <td>${Number(t.file_count) || 0}</td>
           <td>${fmtBytes(t.total_bytes || t.file_size)}</td>
           <td class="status-${t.status}">${t.status}</td>
           <td>${t.speed_bps ? fmtBytes(t.speed_bps) + '/s' : '—'}</td>

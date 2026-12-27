@@ -2,36 +2,41 @@ import { customAlphabet } from 'nanoid';
 import { createHash, randomBytes } from 'crypto';
 
 const generateCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 6);
+const generatePeerId = customAlphabet('abcdefghjkmnpqrstuvwxyz23456789', 8);
 
 /**
  * In-memory room manager with TTL, per-IP limits, passwords, and resume support.
  *
  * Room lifecycle:
  *   1. Sender creates room (optionally with a password) → gets a 6-char code
- *   2. Receiver joins with code (and password if set) → paired
- *   3. Both peers exchange SDP/ICE via the room
- *   4. Room expires after TTL of inactivity or when both leave
+ *   2. One receiver — or several, if the sender allowed it — joins with the code
+ *   3. Peers exchange SDP/ICE via the room
+ *   4. Room ends when the sender leaves, or after TTL of inactivity
  *
- * Resume: each peer gets a secret token to reclaim its own seat. While a
- *         transfer is unfinished the room survives for RESUME_GRACE_MS even
- *         if both peers drop off (e.g. their shared Wi-Fi went down).
+ * Everyone in a room holds a "seat": { id, role, ws, token, timer }.
+ * When a connection drops, the seat is held for RESUME_GRACE_MS so its owner can
+ * reclaim it with the secret token. Shared Wi-Fi can go down, and phones
+ * disconnect a sender who switches to another app to share the link.
  */
 export class RoomManager {
-  constructor({ ttlMs = 600_000, maxPerIp = 10, resumeGraceMs = 300_000 }) {
+  constructor({ ttlMs = 600_000, maxPerIp = 50, resumeGraceMs = 300_000, maxReceivers = 8 }) {
     this.rooms = new Map();
     this.ttlMs = ttlMs;
     this.maxPerIp = maxPerIp;
     this.resumeGraceMs = resumeGraceMs;
+    this.maxReceivers = maxReceivers;
+    this.onDestroy = null; // called with every room that ends
     this._reaper = setInterval(() => this._cleanup(), 30_000);
   }
 
   /**
    * Create a new room.
-   * @param {string} ip       creator's IP
+   * @param {string} ip          creator's IP
    * @param {string} [password]  optional room password (plain text — hashed here)
-   * @returns {{ code: string } | { error: string }}
+   * @param {boolean} [multi]    allow several receivers
+   * @returns {{ room: object } | { error: string }}
    */
-  create(ip, password = null) {
+  create(ip, password = null, multi = false) {
     let count = 0;
     for (const room of this.rooms.values()) {
       if (room.creatorIp === ip) count++;
@@ -43,101 +48,96 @@ export class RoomManager {
     let code;
     do { code = generateCode(); } while (this.rooms.has(code));
 
-    this.rooms.set(code, {
+    const room = {
       code,
       creatorIp: ip,
       passwordHash: password ? hashPassword(password) : null,
-      sender: null,
-      receiver: null,
+      maxReceivers: multi ? this.maxReceivers : 1,
+      sender: newSeat('sender'),
+      receivers: new Map(), // seat id → seat
+      transfers: new Map(), // receiver's seat id → row in the transfer log, while unfinished
       createdAt: Date.now(),
       lastActivity: Date.now(),
-      transferId: null,
-      // Resume state
-      resuming: false,
-      transferring: false,
-      tokens: { sender: null, receiver: null },
-      _resumeTimer: null,
-    });
-
-    return { code };
+    };
+    this.rooms.set(code, room);
+    return { room };
   }
 
-  /**
-   * Join a room. Returns the room or an error.
-   * @param {string} code
-   * @param {string} [password]
-   */
+  /** Take a receiver seat. Returns { room, seat } or { error }. */
   join(code, password = null) {
-    const room = this.rooms.get(code.toUpperCase());
+    const room = this.get(code);
     if (!room) return { error: 'Room not found' };
-    if (room.receiver && !room.resuming) return { error: 'Room is full' };
 
-    // Password check
     if (room.passwordHash) {
       if (!password) return { error: 'Password required' };
       if (hashPassword(password) !== room.passwordHash) return { error: 'Wrong password' };
     }
 
-    room.lastActivity = Date.now();
-    return { room };
+    if (room.receivers.size >= room.maxReceivers) {
+      // Someone who reloaded the page comes back as a newcomer: let them replace a dropped seat.
+      const dropped = [...room.receivers.values()].find((s) => !isOnline(s));
+      if (!dropped) return { error: 'Room is full' };
+      this.removeSeat(room, dropped, 'replaced');
+    }
+
+    const seat = newSeat('receiver');
+    room.receivers.set(seat.id, seat);
+    return { room, seat };
   }
 
-  /** Issue the secret that lets this role reclaim its seat; replaces any earlier one. */
-  issueToken(room, role) {
-    room.tokens[role] = randomBytes(16).toString('hex');
-    return room.tokens[role];
-  }
-
-  /** Reclaim a seat. Returns { room, role } or null. */
+  /** Reclaim a seat after a dropped connection. Returns { room, seat } or null. */
   resume(code, token) {
     const room = this.get(code);
     if (!room || typeof token !== 'string') return null;
-    const role = ['sender', 'receiver'].find((r) => room.tokens[r] === token);
-    if (!role) return null;
-    clearTimeout(room._resumeTimer);
-    room.resuming = false;
-    return { room, role };
+    const seat = [room.sender, ...room.receivers.values()].find((s) => s.token === token);
+    if (!seat) return null;
+    clearTimeout(seat.timer);
+    return { room, seat };
   }
 
   get(code) {
-    const room = this.rooms.get(code.toUpperCase());
+    const room = this.rooms.get(String(code || '').toUpperCase().trim());
     if (room) room.lastActivity = Date.now();
     return room || null;
   }
 
-  destroy(code) {
-    const room = this.rooms.get(code.toUpperCase());
-    if (room?._resumeTimer) clearTimeout(room._resumeTimer);
-    this.rooms.delete(code.toUpperCase());
+  /** The seat's connection dropped: hold it for a while in case its owner returns. */
+  holdSeat(room, seat) {
+    seat.ws = null;
+    clearTimeout(seat.timer);
+    seat.timer = setTimeout(() => this.removeSeat(room, seat, 'timeout'), this.resumeGraceMs);
+    this.notifyOthers(room, seat, { type: 'peer-left', peer: seat.id });
   }
 
   /**
-   * Mark a peer as disconnected but keep the room alive for resume.
-   * @param {string} code
-   * @param {'sender'|'receiver'} role
+   * Give up a seat for good. The room can't go on without its sender.
+   * reason: 'left' | 'cancelled' | 'timeout' | 'replaced'
    */
-  peerDisconnected(code, role) {
-    const room = this.get(code);
+  removeSeat(room, seat, reason) {
+    clearTimeout(seat.timer);
+    this.notifyOthers(room, seat, { type: 'peer-gone', peer: seat.id, reason });
+    if (seat.role === 'sender') this.destroy(room.code);
+    else room.receivers.delete(seat.id);
+  }
+
+  notifyOthers(room, seat, msg) {
+    const others = seat.role === 'sender' ? room.receivers.values() : [room.sender];
+    for (const other of others) send(other.ws, msg);
+  }
+
+  /** Forget a room, optionally telling everyone in it and disconnecting them. */
+  destroy(code, farewell = null) {
+    const room = this.rooms.get(String(code).toUpperCase());
     if (!room) return;
-
-    room[role] = null;
-    room.resuming = true;
-
-    // Clear existing timer
-    if (room._resumeTimer) clearTimeout(room._resumeTimer);
-
-    // If both gone with nothing to resume, destroy immediately
-    if (!room.sender && !room.receiver && !room.transferring) {
-      this.destroy(code);
-      return;
+    this.rooms.delete(room.code);
+    this.onDestroy?.(room);
+    for (const seat of [room.sender, ...room.receivers.values()]) {
+      clearTimeout(seat.timer);
+      if (farewell) {
+        send(seat.ws, farewell);
+        seat.ws?.close(4001, 'Room closed');
+      }
     }
-
-    // Keep room alive for resume grace period
-    room._resumeTimer = setTimeout(() => {
-      room.resuming = false;
-      if (!room.sender && !room.receiver) this.destroy(code);
-      // If one peer is still here, let normal cleanup handle it
-    }, this.resumeGraceMs);
   }
 
   get size() { return this.rooms.size; }
@@ -145,7 +145,7 @@ export class RoomManager {
   snapshot() {
     let waiting = 0, paired = 0;
     for (const r of this.rooms.values()) {
-      if (r.sender && r.receiver) paired++;
+      if (isOnline(r.sender) && [...r.receivers.values()].some(isOnline)) paired++;
       else waiting++;
     }
     return { total: this.rooms.size, waiting, paired };
@@ -154,22 +154,31 @@ export class RoomManager {
   _cleanup() {
     const now = Date.now();
     for (const [code, room] of this.rooms) {
-      if (now - room.lastActivity > this.ttlMs) {
-        for (const ws of [room.sender, room.receiver]) {
-          if (ws?.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'room-expired' }));
-            ws.close(4001, 'Room expired');
-          }
-        }
-        if (room._resumeTimer) clearTimeout(room._resumeTimer);
-        this.rooms.delete(code);
-      }
+      if (now - room.lastActivity > this.ttlMs) this.destroy(code, { type: 'room-expired' });
     }
   }
 
   dispose() { clearInterval(this._reaper); }
 }
 
+export function send(ws, data) {
+  if (ws?.readyState === 1) ws.send(JSON.stringify(data));
+}
+
+export function isOnline(seat) {
+  return seat.ws?.readyState === 1;
+}
+
+function newSeat(role) {
+  return {
+    id: role === 'sender' ? 'sender' : generatePeerId(),
+    role,
+    ws: null,
+    token: randomBytes(16).toString('hex'),
+    timer: null,
+  };
+}
+
 function hashPassword(pw) {
-  return createHash('sha256').update(pw).digest('hex');
+  return createHash('sha256').update(String(pw)).digest('hex');
 }

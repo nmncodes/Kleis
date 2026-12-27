@@ -3,30 +3,64 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Synapse</title>
+  <title>Synapse – Send large files free, no sign-up</title>
+  <meta name="description" content="Send large files straight from one browser to another. Free, encrypted, no sign-up and no app. Your files are never uploaded to a server.">
+  <link rel="canonical" href="{{SITE_URL}}/">
+  <!-- {{GOOGLE_VERIFICATION}} -->
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <meta name="theme-color" content="#111111">
+
+  <!-- Link previews (WhatsApp, LinkedIn, X, …) -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Synapse">
+  <meta property="og:title" content="Send large files free, no sign-up">
+  <meta property="og:description" content="Straight from browser to browser, encrypted. Nothing is uploaded to a server.">
+  <meta property="og:url" content="{{SITE_URL}}/">
+  <meta property="og:image" content="{{SITE_URL}}/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "Synapse",
+    "url": "{{SITE_URL}}/",
+    "description": "Send large files straight from one browser to another. Free, encrypted, no sign-up.",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Any",
+    "browserRequirements": "Requires JavaScript and WebRTC",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "INR" }
+  }
+  </script>
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 
   <header>
     <h1>Synapse</h1>
-    <p class="tagline">encrypted peer-to-peer file transfer</p>
+    <p class="tagline">send large files browser to browser — free, encrypted, no sign-up</p>
   </header>
 
   <main>
 
     <!-- ── Pick role ──────────────────────────────────────── -->
     <section id="pick" class="view active">
-      <div class="card">
+      <div class="card" id="send-card">
         <h2>Send files</h2>
-        <p>Create a room and share the code</p>
+        <p>Drop files or folders anywhere on this page, or create a room first and share the code.</p>
         <div class="field-group">
           <label for="create-password">Password (optional)</label>
           <input type="password" id="create-password" placeholder="leave blank for open room" autocomplete="off">
         </div>
+        <label class="check"><input type="checkbox" id="create-multi"> Allow several people to receive</label>
+        <p id="create-error" class="error-text" hidden></p>
         <button id="btn-send" class="btn">Create room</button>
       </div>
-      <div class="divider">or</div>
+      <div class="divider" id="pick-divider">or</div>
       <div class="card">
         <h2>Receive files</h2>
         <p>Enter the room code</p>
@@ -38,8 +72,43 @@
           <label for="join-password">Password (if required)</label>
           <input type="password" id="join-password" placeholder="room password" autocomplete="off">
         </div>
-        <p id="join-error" class="error-text" style="display:none"></p>
+        <p id="join-error" class="error-text" hidden></p>
         <button id="btn-join" class="btn">Join room</button>
+      </div>
+
+      <div class="about">
+        <h2>How to send a large file</h2>
+        <ol>
+          <li>Drop your files here, or create a room and pick them later.</li>
+          <li>Share the link or QR code. The other person opens it and joins.</li>
+          <li>They accept, and the files go from your browser to theirs.</li>
+        </ol>
+
+        <h2>Questions</h2>
+        <details>
+          <summary>Is there a file size limit?</summary>
+          <p>We don't set one. The receiving device needs enough free space for the file, and both pages must stay open until it finishes.</p>
+        </details>
+        <details>
+          <summary>Are my files uploaded anywhere?</summary>
+          <p>No. Our server only introduces the browsers to each other. The files travel encrypted and, wherever the networks allow it, directly between them. If a network blocks that, an encrypted relay may pass the data along, but it can't read or keep it.</p>
+        </details>
+        <details>
+          <summary>Can I send files from my phone to my laptop?</summary>
+          <p>Yes. Open this page on both and scan the QR code. There is no app to install and no cable needed. It is usually fastest when both are on the same Wi-Fi.</p>
+        </details>
+        <details>
+          <summary>Can I send a folder, or send to several people?</summary>
+          <p>Both. Folders keep their structure: the receiver saves them to a folder of their choice or gets a .zip. To send to several people, tick “Allow several people to receive” when you create the room. Your upload speed is shared between them.</p>
+        </details>
+        <details>
+          <summary>What if the connection drops?</summary>
+          <p>Keep both pages open. The transfer reconnects by itself and continues from where it stopped.</p>
+        </details>
+        <details>
+          <summary>What do you record about me?</summary>
+          <p>For each transfer we save the room code, number of files, total size, time taken and whether it worked. We don't save file names, file contents or IP addresses. When the connection is direct, the person you share with could see your IP address.</p>
+        </details>
       </div>
     </section>
 
@@ -49,10 +118,17 @@
         <h2>Waiting for receiver</h2>
         <div class="code-display">
           <span id="room-code">------</span>
-          <span id="password-badge" class="badge" style="display:none">🔒</span>
+          <span id="password-badge" class="badge" hidden>🔒</span>
         </div>
         <p class="sub">Share this code or link:</p>
         <p class="mono-link" id="room-link">---</p>
+        <div class="btn-row">
+          <button id="btn-copy" class="btn">Copy link</button>
+          <a id="btn-whatsapp" class="btn btn-alt" target="_blank" rel="noopener">WhatsApp</a>
+          <button id="btn-share" class="btn btn-alt" hidden>Share…</button>
+        </div>
+        <p class="sub" id="queued-info"></p>
+        <p class="sub">Keep this page open.</p>
         <div id="qr" class="qr-box"></div>
       </div>
     </section>
@@ -60,15 +136,15 @@
     <!-- ── Sender: pick file ──────────────────────────────── -->
     <section id="send-file" class="view">
       <div class="card center">
-        <h2>Peer connected</h2>
-        <p>Select files or a folder to send</p>
+        <h2 id="peers-title">Receiver connected</h2>
+        <p>Pick files or a folder to send, or drop them here</p>
+        <p id="peers-hint"></p>
         <input type="file" id="file-input" multiple hidden>
         <input type="file" id="folder-input" webkitdirectory hidden>
         <div class="btn-row">
           <button id="btn-pick-file" class="btn">Pick files</button>
           <button id="btn-folder" class="btn btn-alt">Pick folder</button>
         </div>
-        <span id="encryption-badge" class="badge" style="display:none">AES-256</span>
       </div>
     </section>
 
@@ -76,8 +152,23 @@
     <section id="receive-wait" class="view">
       <div class="card center">
         <h2>Connected</h2>
-        <p id="status-text">Waiting for sender to pick files…</p>
+        <p>Waiting for the sender to pick files…</p>
         <div class="spinner"></div>
+      </div>
+    </section>
+
+    <!-- ── Receiver: accept or decline ────────────────────── -->
+    <section id="offer" class="view">
+      <div class="card center">
+        <h2>Accept these files?</h2>
+        <p id="offer-info"></p>
+        <div id="offer-list" class="file-list" hidden></div>
+        <p class="sub">Only accept files from people you know.</p>
+        <div class="btn-row">
+          <button id="btn-accept" class="btn">Accept</button>
+          <button id="btn-accept-folder" class="btn btn-alt">Save to folder…</button>
+          <button id="btn-decline" class="btn btn-alt">Decline</button>
+        </div>
       </div>
     </section>
 
@@ -85,9 +176,10 @@
     <section id="transfer" class="view">
       <div class="card center">
         <h2>Transferring</h2>
-        <span id="encryption-badge" class="badge" style="display:none">AES-256</span>
+        <span class="badge">AES-256</span>
         <p id="transfer-info"></p>
-        <div id="file-list" class="file-list" style="display:none"></div>
+        <div id="peer-list" class="file-list" hidden></div>
+        <div id="file-list" class="file-list" hidden></div>
         <div class="progress-track">
           <div class="progress-bar" id="progress-bar"></div>
         </div>
@@ -95,7 +187,11 @@
           <span id="progress-text">0%</span>
           <span id="speed-info"></span>
         </p>
-        <button id="btn-pause" class="btn btn-alt" disabled>Pause</button>
+        <p id="route-info" class="sub"></p>
+        <div class="btn-row">
+          <button id="btn-pause" class="btn btn-alt" disabled>Pause</button>
+          <button id="btn-cancel" class="btn btn-alt">Cancel</button>
+        </div>
       </div>
     </section>
 
@@ -104,6 +200,7 @@
       <div class="card center">
         <h2>Done</h2>
         <p id="done-message"></p>
+        <p id="done-hint"></p>
         <button id="btn-new" class="btn">New transfer</button>
       </div>
     </section>
@@ -111,16 +208,16 @@
     <!-- ── Error ──────────────────────────────────────────── -->
     <section id="error" class="view">
       <div class="card center">
-        <h2>Error</h2>
+        <h2 id="error-title">Error</h2>
         <p id="error-message"></p>
-        <button class="btn" onclick="location.reload()">Retry</button>
+        <button class="btn" onclick="location.reload()">Start again</button>
       </div>
     </section>
 
   </main>
 
   <footer>
-    <a href="/admin">admin</a>
+    <a href="/admin" rel="nofollow">admin</a>
   </footer>
 
   <script type="module" src="js/app.js"></script>

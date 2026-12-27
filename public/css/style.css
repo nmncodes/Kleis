@@ -78,6 +78,8 @@ input[type="password"] {
 input:focus { border-color: var(--text-dim); }
 input::placeholder { color: var(--text-dim); opacity: 0.5; }
 
+.check { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-dim); margin-bottom: 0.9rem; cursor: pointer; }
+
 /* ── Buttons ──────────────────────────────────────────────── */
 .btn {
   display: inline-block;
@@ -89,6 +91,7 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
   padding: 0.5rem 1.2rem;
   cursor: pointer;
   text-transform: lowercase;
+  text-decoration: none;
   transition: opacity 0.15s;
 }
 .btn:hover { opacity: 0.85; }
@@ -102,7 +105,21 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
 }
 .btn-alt:hover { border-color: var(--text-dim); }
 
-.btn-row { display: flex; gap: 0.6rem; justify-content: center; margin-top: 0.5rem; }
+[hidden] { display: none !important; }
+
+.btn-row { display: flex; flex-wrap: wrap; gap: 0.6rem; justify-content: center; margin-top: 0.5rem; }
+
+/* ── About / FAQ ──────────────────────────────────────────── */
+.about { margin-top: 2rem; font-size: 0.8rem; line-height: 1.6; }
+.about h2 { font-size: 0.95rem; color: var(--accent); margin: 1.5rem 0 0.6rem; text-transform: lowercase; }
+.about ol { padding-left: 1.4rem; }
+.about details { border-bottom: 1px solid var(--border); padding: 0.6rem 0; }
+.about summary { cursor: pointer; }
+.about summary:hover { color: var(--accent); }
+.about details p { margin-top: 0.4rem; color: #999; }
+
+/* Arrived through a share link: show only what's needed to receive. */
+.invited #send-card, .invited #pick-divider { display: none; }
 
 /* ── Room code display ────────────────────────────────────── */
 .code-display {
@@ -117,11 +134,15 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
   word-break: break-all;
 }
 
+#send-wait .btn-row { margin: 0.8rem 0; }
+
 /* ── QR box ───────────────────────────────────────────────── */
 .qr-box {
   margin: 1rem auto 0;
-  width: 160px;
-  height: 160px;
+  width: 192px;
+  height: 192px;
+  padding: 16px;     /* scanners need a light border around the code */
+  background: #fff;
 }
 .qr-box canvas, .qr-box img { width: 100% !important; height: 100% !important; }
 
@@ -145,7 +166,21 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
   color: var(--text-dim);
 }
 
-#btn-pause { margin-top: 1rem; }
+#route-info { min-height: 1.2em; margin-top: 0.6rem; }
+
+/* ── Drag and drop ────────────────────────────────────────── */
+.dragging::after {
+  content: 'drop to send';
+  position: fixed;
+  inset: 0.6rem;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  background: rgb(17 17 17 / 0.85);
+  color: var(--accent);
+  font-size: 1.2rem;
+  pointer-events: none;
+}
 
 /* ── Badges ───────────────────────────────────────────────── */
 .badge {
@@ -190,6 +225,7 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
 .file-status { font-size: 0.65rem; text-transform: uppercase; color: var(--text-dim); }
 .file-status.sending { color: var(--accent); }
 .file-status.done { color: #6b6; }
+.file-status.failed { color: #e55; }
 
 /* ── Spinner ──────────────────────────────────────────────── */
 .spinner {

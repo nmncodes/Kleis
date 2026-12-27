@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { isOnline } from './rooms.js';
 
 /* ── Public stats ─────────────────────────────────────────── */
 export function statsRouter(db, rooms) {
@@ -52,8 +53,8 @@ export function adminRouter(db, rooms) {
     const limit = Math.min(Number(req.query.limit) || 50, 200);
     const offset = Number(req.query.offset) || 0;
     const rows = db.prepare(`
-      SELECT id, room_code, file_name, file_size, file_count, total_bytes,
-             sender_ip, receiver_ip, status, chunks_sent, duration_ms, speed_bps,
+      SELECT id, room_code, file_size, file_count, total_bytes,
+             status, chunks_sent, duration_ms, speed_bps,
              started_at
       FROM transfers ORDER BY id DESC LIMIT ? OFFSET ?
     `).all(limit, offset);
@@ -67,9 +68,8 @@ export function adminRouter(db, rooms) {
       list.push({
         code,
         hasPassword: !!room.passwordHash,
-        hasSender: !!room.sender,
-        hasReceiver: !!room.receiver,
-        resuming: room.resuming,
+        hasSender: isOnline(room.sender),
+        receivers: [...room.receivers.values()].filter(isOnline).length,
         createdAt: room.createdAt,
         lastActivity: room.lastActivity,
       });
@@ -80,16 +80,8 @@ export function adminRouter(db, rooms) {
   // Kill a room
   router.delete('/rooms/:code', (req, res) => {
     const code = req.params.code.toUpperCase();
-    const room = rooms.get(code);
-    if (!room) return res.status(404).json({ error: 'Room not found' });
-
-    for (const ws of [room.sender, room.receiver]) {
-      if (ws?.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Room closed by admin' }));
-        ws.close(4002, 'Admin close');
-      }
-    }
-    rooms.destroy(code);
+    if (!rooms.get(code)) return res.status(404).json({ error: 'Room not found' });
+    rooms.destroy(code, { type: 'room-expired' });
     res.json({ ok: true });
   });
 
