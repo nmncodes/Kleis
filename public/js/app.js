@@ -20,6 +20,7 @@ const ICE_REFRESH_MS = 60 * 60 * 1000; // relay credentials expire
 /* ── State ────────────────────────────────────────────────── */
 let ws = null;
 let reconnectTimer = null;
+let pendingRequest = null; // a create or join made before the socket was open
 let room = null;     // { code, token, role: 'sender' | 'receiver', multi, closing }
 let errorBox = 'join-error'; // where to show the server's answer to our last request
 
@@ -46,6 +47,8 @@ function connect() {
 
   socket.onopen = () => {
     if (room) send({ type: 'resume', code: room.code, token: room.token });
+    else if (pendingRequest) send(pendingRequest);
+    pendingRequest = null;
   };
   socket.onclose = () => {
     if (ws === socket) reconnectSoon();
@@ -63,6 +66,12 @@ function reconnectSoon() {
 
 function send(msg) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+/** Ask for a room now, or as soon as we're connected. */
+function requestRoom(msg) {
+  if (ws?.readyState === WebSocket.OPEN) send(msg);
+  else pendingRequest = msg;
 }
 
 function leaveRoom(reason) {
@@ -163,7 +172,7 @@ const needsServer = (transfer) => ['waiting', 'connecting', 'reconnecting'].incl
 function createRoom() {
   errorBox = 'create-error';
   setHidden(errorBox, true);
-  send({
+  requestRoom({
     type: 'create',
     password: $('create-password').value || undefined,
     multi: $('create-multi').checked,
@@ -349,7 +358,7 @@ function joinRoom() {
   if (!code) return;
   errorBox = 'join-error';
   setHidden(errorBox, true);
-  send({ type: 'join', code, password: $('join-password').value || undefined });
+  requestRoom({ type: 'join', code, password: $('join-password').value || undefined });
 }
 
 function newInbound() {
