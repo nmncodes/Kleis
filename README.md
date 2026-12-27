@@ -72,6 +72,7 @@ npm start               # → http://localhost:3000
 - **Raw WebRTC over PeerJS** — full control over ICE, SDP, and data channel config
 - **Parallel connections** — each transfer is spread over 8 peer connections with independent congestion control, so packet loss doesn't stall the whole transfer
 - **Back-pressure** — each connection is refilled as its buffer drains, and the sender never gets more than 64 MB ahead of what the receiver has stored
+- **Resumable transfers** — if the connection drops, both sides reconnect automatically (for up to 5 min, with both tabs left open) and only the missing data is sent
 - **Room TTL** — rooms auto-expire after 10 min of inactivity (active transfers keep theirs alive); reaper runs every 30s
 - **Per-IP rate limiting** — max 10 rooms per IP, 100 API requests per 15 min
 - **Transfer logging** — every transfer logged to SQLite with file size, duration, speed, status

@@ -15,11 +15,13 @@ import { WebSocketServer } from 'ws';
  *     { type: "transfer-complete", chunks, durationMs, speedBps, fileCount, totalBytes }
  *     { type: "transfer-failed", reason }
  *     { type: "ping" }                               → keep the room (and host) alive during a transfer
- *     { type: "resume", code }                      → reconnect to existing room for resume
+ *     { type: "resume", code, token }               → reclaim our seat after a dropped connection
  *
  *   Server → Client:
- *     { type: "room-created", code, hasPassword }
- *     { type: "room-joined", code, resuming }
+ *     { type: "room-created", code, token, hasPassword }
+ *     { type: "room-joined", code, token }
+ *     { type: "room-resumed", peerOnline }
+ *     { type: "resume-failed" }
  *     { type: "peer-joined" }
  *     { type: "peer-left", resumable }
  *     { type: "peer-resumed" }
@@ -72,7 +74,7 @@ export function createSignaling(httpServer, rooms, db) {
           myRole = 'sender';
           const room = rooms.get(myRoom);
           room.sender = ws;
-          send(ws, { type: 'room-created', code: myRoom, hasPassword: !!msg.password });
+          send(ws, { type: 'room-created', code: myRoom, token: rooms.issueToken(room, myRole), hasPassword: !!msg.password });
           break;
         }
 
@@ -88,7 +90,8 @@ export function createSignaling(httpServer, rooms, db) {
           myRole = 'receiver';
           room.receiver = ws;
           room.resuming = false;
-          send(ws, { type: 'room-joined', code, resuming: false });
+          room.transferring = false; // a newcomer has nothing to resume
+          send(ws, { type: 'room-joined', code, token: rooms.issueToken(room, myRole) });
 
           if (room.sender?.readyState === 1) {
             send(room.sender, { type: 'peer-joined' });
@@ -96,34 +99,25 @@ export function createSignaling(httpServer, rooms, db) {
           break;
         }
 
-        // ── Resume — reconnect to existing room ──────────────────
+        // ── Resume — reclaim a seat in an existing room ──────────
         case 'resume': {
           if (myRoom) return send(ws, { type: 'error', message: 'Already in a room' });
-          const code = (msg.code || '').toUpperCase().trim();
-          const room = rooms.get(code);
-          if (!room) return send(ws, { type: 'error', message: 'Room not found or expired' });
-          if (!room.resuming) return send(ws, { type: 'error', message: 'Room is not in resume state' });
+          const code = String(msg.code || '').toUpperCase().trim();
+          const result = rooms.resume(code, msg.token);
+          if (!result) return send(ws, { type: 'resume-failed' });
 
-          // Figure out which role is missing
-          if (!room.sender) {
-            myRole = 'sender';
-            room.sender = ws;
-          } else if (!room.receiver) {
-            myRole = 'receiver';
-            room.receiver = ws;
-          } else {
-            return send(ws, { type: 'error', message: 'Room is full' });
-          }
-
+          const { room, role } = result;
+          // After a network change the old socket can look alive for minutes; replace it.
+          const oldSocket = room[role];
+          room[role] = ws;
           myRoom = code;
-          room.resuming = false;
-          send(ws, { type: 'room-joined', code, resuming: true });
+          myRole = role;
+          oldSocket?.close();
 
-          // Notify the other peer
-          const peer = myRole === 'sender' ? room.receiver : room.sender;
-          if (peer?.readyState === 1) {
-            send(peer, { type: 'peer-resumed' });
-          }
+          const peer = role === 'sender' ? room.receiver : room.sender;
+          const peerOnline = peer?.readyState === 1;
+          send(ws, { type: 'room-resumed', peerOnline });
+          if (peerOnline) send(peer, { type: 'peer-resumed' });
           break;
         }
 
@@ -148,6 +142,7 @@ export function createSignaling(httpServer, rooms, db) {
         case 'transfer-start': {
           const room = myRoom && rooms.get(myRoom);
           if (!room) return;
+          room.transferring = true;
           try {
             const info = insertTransfer.run(
               myRoom,
@@ -164,6 +159,7 @@ export function createSignaling(httpServer, rooms, db) {
 
         case 'transfer-complete': {
           const room = myRoom && rooms.get(myRoom);
+          if (room) room.transferring = false;
           if (!room?.transferId) return;
           try {
             completeTransfer.run(
@@ -181,6 +177,7 @@ export function createSignaling(httpServer, rooms, db) {
 
         case 'transfer-failed': {
           const room = myRoom && rooms.get(myRoom);
+          if (room) room.transferring = false;
           if (!room?.transferId) return;
           try { failTransfer.run(room.transferId); } catch { /* */ }
           room.transferId = null;
@@ -195,7 +192,7 @@ export function createSignaling(httpServer, rooms, db) {
     ws.on('close', () => {
       if (!myRoom) return;
       const room = rooms.get(myRoom);
-      if (!room) return;
+      if (room?.[myRole] !== ws) return; // gone, or this seat was already reclaimed
 
       const peer = myRole === 'sender' ? room.receiver : room.sender;
 

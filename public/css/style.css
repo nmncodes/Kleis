@@ -93,6 +93,8 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
 }
 .btn:hover { opacity: 0.85; }
 
+.btn:disabled { opacity: 0.4; cursor: default; }
+
 .btn-alt {
   background: transparent;
   color: var(--text);
@@ -142,6 +144,8 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
   font-size: 0.75rem;
   color: var(--text-dim);
 }
+
+#btn-pause { margin-top: 1rem; }
 
 /* ── Badges ───────────────────────────────────────────────── */
 .badge {

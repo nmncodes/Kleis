@@ -1,5 +1,5 @@
 import { customAlphabet } from 'nanoid';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 
 const generateCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 6);
 
@@ -12,11 +12,12 @@ const generateCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 6);
  *   3. Both peers exchange SDP/ICE via the room
  *   4. Room expires after TTL of inactivity or when both leave
  *
- * Resume: when a peer disconnects, the room survives for RESUME_GRACE_MS
- *         so the peer can reconnect and resume the transfer.
+ * Resume: each peer gets a secret token to reclaim its own seat. While a
+ *         transfer is unfinished the room survives for RESUME_GRACE_MS even
+ *         if both peers drop off (e.g. their shared Wi-Fi went down).
  */
 export class RoomManager {
-  constructor({ ttlMs = 600_000, maxPerIp = 10, resumeGraceMs = 60_000 }) {
+  constructor({ ttlMs = 600_000, maxPerIp = 10, resumeGraceMs = 300_000 }) {
     this.rooms = new Map();
     this.ttlMs = ttlMs;
     this.maxPerIp = maxPerIp;
@@ -53,8 +54,8 @@ export class RoomManager {
       transferId: null,
       // Resume state
       resuming: false,
-      lastChunkIndex: { sender: 0, receiver: 0 },
-      currentFileIndex: 0,
+      transferring: false,
+      tokens: { sender: null, receiver: null },
       _resumeTimer: null,
     });
 
@@ -79,6 +80,23 @@ export class RoomManager {
 
     room.lastActivity = Date.now();
     return { room };
+  }
+
+  /** Issue the secret that lets this role reclaim its seat; replaces any earlier one. */
+  issueToken(room, role) {
+    room.tokens[role] = randomBytes(16).toString('hex');
+    return room.tokens[role];
+  }
+
+  /** Reclaim a seat. Returns { room, role } or null. */
+  resume(code, token) {
+    const room = this.get(code);
+    if (!room || typeof token !== 'string') return null;
+    const role = ['sender', 'receiver'].find((r) => room.tokens[r] === token);
+    if (!role) return null;
+    clearTimeout(room._resumeTimer);
+    room.resuming = false;
+    return { room, role };
   }
 
   get(code) {
@@ -108,8 +126,8 @@ export class RoomManager {
     // Clear existing timer
     if (room._resumeTimer) clearTimeout(room._resumeTimer);
 
-    // If both gone, destroy immediately
-    if (!room.sender && !room.receiver) {
+    // If both gone with nothing to resume, destroy immediately
+    if (!room.sender && !room.receiver && !room.transferring) {
       this.destroy(code);
       return;
     }
@@ -117,7 +135,8 @@ export class RoomManager {
     // Keep room alive for resume grace period
     room._resumeTimer = setTimeout(() => {
       room.resuming = false;
-      // If still missing a peer, let normal cleanup handle it
+      if (!room.sender && !room.receiver) this.destroy(code);
+      // If one peer is still here, let normal cleanup handle it
     }, this.resumeGraceMs);
   }
 

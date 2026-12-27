@@ -36,6 +36,14 @@ export function setStatusText(text) {
   if (el) el.textContent = text;
 }
 
+/* ── Pause button ─────────────────────────────────────────── */
+export function setPauseButton({ enabled, paused }) {
+  const el = document.getElementById('btn-pause');
+  if (!el) return;
+  el.disabled = !enabled;
+  el.textContent = paused ? 'Resume' : 'Pause';
+}
+
 /* ── Multi-file list ──────────────────────────────────────── */
 export function showFileList(files) {
   const container = document.getElementById('file-list');

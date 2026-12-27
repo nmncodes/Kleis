@@ -9,19 +9,27 @@
  *
  *   Sender → receiver
  *     { type: "files", files: [{ name, size }] }   — repeated for long lists
- *     { type: "start", key: JWK }
+ *     { type: "start", transferId, key: JWK }
+ *     { type: "error", message }
+ *     { type: "pause", paused }         — the current state, whenever it changes
  *   Receiver → sender
- *     { type: "ready" }                 — destinations are open, send data
+ *     { type: "have", files: [[fileIndex, [[start, end], …]], …] }   — only when resuming
+ *     { type: "ready", bytes }          — destinations are open, send what's missing
  *     { type: "ack", bytes }            — total bytes stored so far
  *     { type: "file-done", fileIndex }
  *     { type: "complete" }
+ *     { type: "pause", paused }         — asks the sender to pause or continue
  *     { type: "error", message }
+ *
+ * Resuming: after a lost connection both sides set up new channels and run the
+ * same handshake again. The receiver recognises the transferId, keeps what it
+ * already stored and reports it with "have", and the sender skips those ranges.
  *
  * Every binary message is self-describing, so chunks may arrive in any order:
  *   [uint32 fileIndex][float64 offset][12-byte IV][AES-GCM ciphertext]
  */
 
-import { generateKey, exportKey, importKey, encryptChunk, decryptChunk, FRAME_OVERHEAD } from './crypto.js';
+import { exportKey, importKey, encryptChunk, decryptChunk, FRAME_OVERHEAD } from './crypto.js';
 
 const HEADER_SIZE      = 12;
 const CHUNK_SIZE       = 128 * 1024;
@@ -36,26 +44,36 @@ const PICKER_MIN_SIZE  = 100 * 1024 * 1024;
 
 // ── Sender ─────────────────────────────────────────────────────
 
+/** The peer connection dropped; the transfer itself can still be resumed. */
+export class ConnectionLostError extends Error {}
+
 /**
  * Send files over the given channels. Resolves once the receiver has stored
  * everything. Lanes that open late join in; lanes that never open are ignored.
+ * Rejects with a ConnectionLostError if calling again with new channels and the
+ * same transferId and key can continue the transfer.
  *
  * opts:
+ *   transferId, key         — identify the transfer; the same on every attempt
  *   maxMessageSize()        — largest message the connection accepts
  *   signal                  — AbortSignal; aborting rejects with signal.reason
- *   onStart()               — receiver is ready, data starts flowing
+ *   paused                  — start out paused (resuming a transfer that was paused)
+ *   onStart(bytes, setPaused) — receiver is ready and already holds this many bytes;
+ *                             setPaused(bool) pauses or continues from our side
+ *   onPause(paused)         — the receiver paused or continued
  *   onFileStart(index)
  *   onFileComplete(index)
  *   onProgress(bytes)       — total bytes confirmed by the receiver
  */
 export function sendFiles(files, channels, opts = {}) {
-  const { maxMessageSize, signal, onStart, onFileStart, onFileComplete, onProgress } = opts;
+  const { transferId, key, maxMessageSize, signal, onPause, onStart, onFileStart, onFileComplete, onProgress } = opts;
   const ctrl = channels[0];
 
   return new Promise((resolve, reject) => {
     let finished = false;
     let acked = 0;
     let allocated = 0;
+    let paused = !!opts.paused;
     let waiters = [];
 
     const wake = () => { const w = waiters; waiters = []; w.forEach((fn) => fn()); };
@@ -66,13 +84,19 @@ export function sendFiles(files, channels, opts = {}) {
       wake();
       settle(value);
     };
-    const fail = (err) => finish(reject, err);
+    const fail = (err) => {
+      if (!finished && !(err instanceof ConnectionLostError)) {
+        // Not recoverable: tell the receiver so it doesn't wait for us to return.
+        try { sendJson(ctrl, { type: 'error', message: `Sender: ${err.message}` }); } catch { /* channel gone */ }
+      }
+      finish(reject, err);
+    };
 
     if (signal?.aborted) return fail(signal.reason);
     signal?.addEventListener('abort', () => fail(signal.reason));
 
-    let key;
-    const nextChunk = chunkSource(files, () =>
+    const have = new Map(); // file index → byte ranges the receiver already holds
+    const nextChunk = chunkSource(files, have, () =>
       Math.min(CHUNK_SIZE, (maxMessageSize?.() || 64 * 1024) - HEADER_SIZE - FRAME_OVERHEAD), onFileStart);
 
     // Lanes pull from one shared source, so faster lanes naturally carry more.
@@ -80,7 +104,7 @@ export function sendFiles(files, channels, opts = {}) {
       for (;;) {
         // Event-driven rather than polled: timers are throttled in background tabs.
         while (!finished
-          && (channel.bufferedAmount > LANE_BUFFER_HIGH || allocated - acked > MAX_UNACKED)) {
+          && (paused || channel.bufferedAmount > LANE_BUFFER_HIGH || allocated - acked > MAX_UNACKED)) {
           await changed();
         }
         if (finished) return;
@@ -89,11 +113,20 @@ export function sendFiles(files, channels, opts = {}) {
         allocated += chunk.length;
 
         const block = await chunk.block;
-        const plain = new Uint8Array(block, chunk.blockOffset, chunk.length);
+        const plain = new Uint8Array(block, chunk.offset % BLOCK_SIZE, chunk.length);
         const message = await encryptChunk(key, makeHeader(chunk.fileIndex, chunk.offset), plain);
         if (finished) return;
         channel.send(message);
       }
+    }
+
+    // The sender owns the pause state and announces every change, so both sides
+    // always end up agreeing even if they press the button at the same time.
+    function setPaused(value) {
+      if (finished) return;
+      paused = value;
+      if (ctrl.readyState === 'open') sendJson(ctrl, { type: 'pause', paused });
+      wake();
     }
 
     function startLanes() {
@@ -107,13 +140,24 @@ export function sendFiles(files, channels, opts = {}) {
     }
 
     for (const channel of channels) {
-      channel.addEventListener('close', () => fail(new Error('Connection to receiver lost')));
+      channel.addEventListener('close', () => fail(new ConnectionLostError('Connection to receiver lost')));
     }
 
     ctrl.onmessage = (e) => {
       const msg = JSON.parse(e.data);
-      if (msg.type === 'ready') { onStart?.(); startLanes(); }
+      if (msg.type === 'have') {
+        for (const [fileIndex, ranges] of msg.files) {
+          have.set(fileIndex, ranges);
+          for (const [start, end] of ranges) allocated += end - start;
+        }
+      } else if (msg.type === 'ready') {
+        acked = msg.bytes;
+        onStart?.(acked, setPaused);
+        setPaused(paused);
+        startLanes();
+      }
       else if (msg.type === 'ack') { acked = msg.bytes; onProgress?.(acked); wake(); }
+      else if (msg.type === 'pause') { setPaused(msg.paused === true); onPause?.(paused); }
       else if (msg.type === 'file-done') onFileComplete?.(msg.fileIndex);
       else if (msg.type === 'complete') finish(resolve);
       else if (msg.type === 'error') fail(new Error(msg.message));
@@ -121,83 +165,121 @@ export function sendFiles(files, channels, opts = {}) {
 
     ctrl.addEventListener('open', async () => {
       try {
-        key = await generateKey();
         const list = files.map((f) => ({ name: f.name, size: f.size }));
         for (let i = 0; i < list.length; i += FILES_PER_MSG) {
           sendJson(ctrl, { type: 'files', files: list.slice(i, i + FILES_PER_MSG) });
         }
-        sendJson(ctrl, { type: 'start', key: await exportKey(key) });
+        sendJson(ctrl, { type: 'start', transferId, key: await exportKey(key) });
       } catch (err) { fail(err); }
     }, { once: true });
   });
 }
 
-/** Returns a function handing out consecutive chunks across all files, then null. */
-function chunkSource(files, getChunkSize, onFileStart) {
+/** Returns a function handing out the chunks the receiver doesn't have yet, then null. */
+function chunkSource(files, have, getChunkSize, onFileStart) {
   let fileIndex = 0;
   let offset = 0;
-  let block = null; // Promise<ArrayBuffer>, shared by every chunk in the block
+  let rangeIndex = 0;     // next range in have.get(fileIndex)
+  let startedFile = -1;
+  let blockStart = -1;
+  let block = null;       // Promise<ArrayBuffer>, shared by every chunk in the block
 
   return () => {
-    while (fileIndex < files.length && offset >= files[fileIndex].size) {
-      fileIndex++;
-      offset = 0;
+    for (; fileIndex < files.length; fileIndex++, offset = 0, rangeIndex = 0, blockStart = -1) {
+      const file = files[fileIndex];
+      const ranges = have.get(fileIndex) || [];
+      while (ranges[rangeIndex]?.[0] === offset) offset = ranges[rangeIndex++][1];
+      if (offset >= file.size) continue;
+
+      if (startedFile !== fileIndex) {
+        startedFile = fileIndex;
+        onFileStart?.(fileIndex);
+      }
+      const wantedBlock = offset - (offset % BLOCK_SIZE);
+      if (wantedBlock !== blockStart) {
+        blockStart = wantedBlock;
+        block = file.slice(blockStart, blockStart + BLOCK_SIZE).arrayBuffer();
+      }
+      const gapEnd = ranges[rangeIndex]?.[0] ?? file.size;
+      const length = Math.min(getChunkSize(), blockStart + BLOCK_SIZE - offset, gapEnd - offset);
+      const chunk = { fileIndex, offset, length, block };
+      offset += length;
+      return chunk;
     }
-    if (fileIndex >= files.length) return null;
-
-    const file = files[fileIndex];
-    if (offset === 0) onFileStart?.(fileIndex);
-    const blockOffset = offset % BLOCK_SIZE;
-    if (blockOffset === 0) block = file.slice(offset, offset + BLOCK_SIZE).arrayBuffer();
-
-    const length = Math.min(getChunkSize(), BLOCK_SIZE - blockOffset, file.size - offset);
-    const chunk = { fileIndex, offset, length, block, blockOffset };
-    offset += length;
-    return chunk;
+    return null;
   };
 }
 
 // ── Receiver ───────────────────────────────────────────────────
 
 /**
- * Receive files. Returns { addChannel(channel, isControl), fail(err) };
- * addChannel must be called synchronously from the `datachannel` event.
+ * Receive files. The receiver outlives individual connections: call attach()
+ * for every new set of channels, then addChannel(channel, isControl) for each,
+ * synchronously from the `datachannel` event. Lost connections are the caller's
+ * business; fail(err) gives up and discards what was received.
  *
  * opts:
- *   onStart(files)                 — [{ name, size }]
+ *   onStart(files, bytes)          — [{ name, size }], bytes already held (> 0 when resuming)
  *   onProgress(received, total)    — bytes across all files
  *   onComplete(fileCount, totalSize)
+ *   onPause(paused)                — the sender's current pause state
  *   onError(err)
  */
 export function createReceiver(opts = {}) {
-  const { onStart, onProgress, onComplete, onError } = opts;
+  const { onStart, onProgress, onComplete, onPause, onError } = opts;
 
   let ctrl = null;
+  let incoming = [];    // file list announced on the current control channel
+  let transferId = null;
   let key = null;
-  let finished = false;
-  let files = [];   // { name, size, received, sink }
+  let sinksOpen = null; // Promise
+  let failed = false;
+  let completed = false;
+  let files = [];       // { name, size, ranges, received, done, sink }
   let total = 0;
   let stored = 0;
   let filesDone = 0;
   let ackedBytes = 0;
   let ackedAt = 0;
 
+  // Dropping messages while disconnected is fine: a resume resends the full state.
+  const tell = (msg) => { if (ctrl?.readyState === 'open') sendJson(ctrl, msg); };
+
   function fail(err) {
-    if (finished) return;
-    finished = true;
-    for (const f of files) f.sink?.abort();
-    try { sendJson(ctrl, { type: 'error', message: `Receiver: ${err.message}` }); } catch { /* channel gone */ }
+    if (failed || completed) return;
+    failed = true;
+    for (const f of files) if (!f.done) f.sink?.abort();
+    tell({ type: 'error', message: `Receiver: ${err.message}` });
     onError?.(err);
   }
 
-  async function start(jwk) {
-    key = await importKey(jwk);
-    total = files.reduce((sum, f) => sum + f.size, 0);
-    for (const f of files) f.sink = await openSink(f);
-    if (finished) return;
-    onStart?.(files);
+  async function start(msg, announced, channel) {
+    const isNew = msg.transferId !== transferId;
+    if (isNew) {
+      transferId = msg.transferId;
+      files = announced;
+      stored = filesDone = ackedBytes = 0;
+      completed = false;
+      total = files.reduce((sum, f) => sum + f.size, 0);
+      sinksOpen = (async () => {
+        key = await importKey(msg.key);
+        for (const f of files) f.sink = await openSink(f);
+      })();
+    }
+    await sinksOpen;
+    if (failed || ctrl !== channel) return; // superseded by a newer connection
+
+    // `ranges` includes chunks still being written, so nothing is ever sent twice.
+    const held = files.flatMap((f, i) => (f.ranges.length ? [[i, f.ranges]] : []));
+    for (let i = 0; i < held.length; i += FILES_PER_MSG) {
+      tell({ type: 'have', files: held.slice(i, i + FILES_PER_MSG) });
+    }
+    if (!completed) onStart?.(files, stored);
     // The sender holds all data until this, so nothing can arrive before the sinks exist.
-    sendJson(ctrl, { type: 'ready' });
+    tell({ type: 'ready', bytes: stored });
+
+    files.forEach((f, i) => { if (f.done) tell({ type: 'file-done', fileIndex: i }); });
+    if (completed) { tell({ type: 'complete' }); return; }
     for (let i = 0; i < files.length; i++) {
       if (files[i].size === 0) await completeFile(i);
     }
@@ -209,15 +291,18 @@ export function createReceiver(opts = {}) {
     const fileIndex = header.getUint32(0);
     const offset = header.getFloat64(4);
     const file = files[fileIndex];
+    const end = offset + message.byteLength - HEADER_SIZE - FRAME_OVERHEAD;
+    if (!file || !(offset >= 0) || end > file.size || !addRange(file.ranges, offset, end)) {
+      throw new Error('Invalid chunk');
+    }
 
     let data;
     try { data = await decryptChunk(key, message, HEADER_SIZE); }
     catch { throw new Error('Decryption failed'); }
-    if (finished) return;
-    if (!file || !(offset >= 0) || offset + data.byteLength > file.size) throw new Error('Invalid chunk');
+    if (failed) return;
 
     await file.sink.write(offset, data);
-    if (finished) return;
+    if (failed) return;
     file.received += data.byteLength;
     stored += data.byteLength;
 
@@ -225,41 +310,59 @@ export function createReceiver(opts = {}) {
     if (stored - ackedBytes >= ACK_BYTES || now - ackedAt >= ACK_INTERVAL_MS || stored === total) {
       ackedBytes = stored;
       ackedAt = now;
-      sendJson(ctrl, { type: 'ack', bytes: stored });
+      tell({ type: 'ack', bytes: stored });
       onProgress?.(stored, total);
     }
     if (file.received === file.size) await completeFile(fileIndex);
   }
 
   async function completeFile(fileIndex) {
-    await files[fileIndex].sink.close();
-    if (finished) return;
-    sendJson(ctrl, { type: 'file-done', fileIndex });
+    const file = files[fileIndex];
+    if (file.closing) return;
+    file.closing = true;
+    await file.sink.close();
+    if (failed) return;
+    file.done = true;
+    tell({ type: 'file-done', fileIndex });
     if (++filesDone === files.length) completeAll();
   }
 
   function completeAll() {
-    finished = true;
-    sendJson(ctrl, { type: 'complete' });
+    completed = true;
+    tell({ type: 'complete' });
     onComplete?.(files.length, total);
+  }
+
+  function attach() {
+    ctrl = null;
+    incoming = [];
   }
 
   function addChannel(channel, isControl) {
     if (isControl) ctrl = channel;
-    channel.addEventListener('close', () => fail(new Error('Connection to sender lost')));
     channel.onmessage = (e) => {
-      if (finished) return;
+      if (failed) return;
       if (typeof e.data !== 'string') { onChunk(e.data).catch(fail); return; }
+      if (channel !== ctrl) return;
       const msg = JSON.parse(e.data);
       if (msg.type === 'files') {
-        for (const f of msg.files) files.push({ name: f.name, size: f.size, received: 0, sink: null });
+        for (const f of msg.files) {
+          incoming.push({ name: f.name, size: f.size, ranges: [], received: 0, closing: false, done: false, sink: null });
+        }
       } else if (msg.type === 'start') {
-        start(msg.key).catch(fail);
+        start(msg, incoming, channel).catch(fail);
+      } else if (msg.type === 'pause') {
+        onPause?.(msg.paused === true);
+      } else if (msg.type === 'error') {
+        fail(new Error(msg.message));
       }
     };
   }
 
-  return { addChannel, fail };
+  /** Ask the sender to pause or continue. */
+  const setPaused = (paused) => tell({ type: 'pause', paused });
+
+  return { attach, addChannel, setPaused, fail };
 }
 
 /** Stream big files straight to disk when the browser allows it, else collect Blobs. */
@@ -316,6 +419,22 @@ function blobSink(file) {
 
 function sendJson(channel, data) {
   channel.send(JSON.stringify(data));
+}
+
+/** Add [start, end) to a sorted list of merged ranges. Returns false if it overlaps one. */
+function addRange(ranges, start, end) {
+  let i = ranges.length;
+  while (i > 0 && ranges[i - 1][0] >= start) i--;
+  const prev = ranges[i - 1];
+  const next = ranges[i];
+  if ((prev && prev[1] > start) || (next && next[0] < end)) return false;
+  const joinsPrev = prev?.[1] === start;
+  const joinsNext = next?.[0] === end;
+  if (joinsPrev && joinsNext) { prev[1] = next[1]; ranges.splice(i, 1); }
+  else if (joinsPrev) prev[1] = end;
+  else if (joinsNext) next[0] = start;
+  else ranges.splice(i, 0, [start, end]);
+  return true;
 }
 
 function makeHeader(fileIndex, offset) {

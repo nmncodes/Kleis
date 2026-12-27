@@ -22,7 +22,7 @@ const db = initDb();
 const rooms = new RoomManager({
   ttlMs:         Number(process.env.ROOM_TTL_MS)        || 600_000,
   maxPerIp:      Number(process.env.MAX_ROOMS_PER_IP)   || 10,
-  resumeGraceMs: Number(process.env.RESUME_GRACE_MS)    || 60_000,
+  resumeGraceMs: Number(process.env.RESUME_GRACE_MS)    || 300_000,
 });
 
 /* ── Rate limiter ─────────────────────────────────────────── */
