@@ -1,4 +1,4 @@
-# Synapse
+# Fileslinger
 
 Browser-to-browser file transfer via WebRTC. No server storage, no sign-up.
 

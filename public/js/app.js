@@ -191,7 +191,7 @@ function showRoom(hasPassword) {
   };
   $('btn-share').hidden = !navigator.share;
   $('btn-share').onclick = () =>
-    navigator.share({ title: 'Synapse', text, url: link }).catch(() => { /* dismissed */ });
+    navigator.share({ title: 'Fileslinger', text, url: link }).catch(() => { /* dismissed */ });
 
   showSenderWaiting();
 }
