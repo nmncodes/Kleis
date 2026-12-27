@@ -40,7 +40,9 @@ export function createIceServers(env = process.env) {
           signal: AbortSignal.timeout(3000),
         });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      cloudflare = [(await res.json()).iceServers].flat();
+      // Browsers refuse port 53, and only waste time trying it.
+      cloudflare = [(await res.json()).iceServers].flat()
+        .map((s) => ({ ...s, urls: [s.urls].flat().filter((url) => !/:53(\?|$)/.test(url)) }));
       refreshAt = Date.now() + REFRESH_MS;
     } catch (err) {
       console.error('[ice] Could not get Cloudflare TURN credentials:', err.message);

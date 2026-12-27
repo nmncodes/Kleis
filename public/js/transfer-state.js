@@ -103,8 +103,10 @@ export class TransferState {
     this.onDropped();
   }
 
-  complete() {
+  /** report() runs before anyone hears it's done, because the app may then leave the room. */
+  complete(report) {
     this.durationMs = Math.max(1, Date.now() - this.#startedAt);
+    report?.();
     this.end('done');
   }
 

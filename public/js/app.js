@@ -70,6 +70,7 @@ function send(msg) {
 
 /** Ask for a room now, or as soon as we're connected. */
 function requestRoom(msg) {
+  loadIceServers(); // fresh relay credentials, in case they failed to load or expired
   if (ws?.readyState === WebSocket.OPEN) send(msg);
   else pendingRequest = msg;
 }
@@ -97,6 +98,7 @@ async function handleMessage(msg) {
     case 'room-joined':
       room = { code: msg.code, token: msg.token, role: 'receiver' };
       newInbound();
+      setText('receive-status', 'Waiting for the sender to pick files…');
       showView('receive-wait');
       break;
 
@@ -122,8 +124,14 @@ async function handleMessage(msg) {
       else senderGone(msg.reason);
       break;
 
+    case 'transfer-failed':
+      // Usually the direct connection has already told us why.
+      if (inbound && !inbound.finished) inbound.fail(new Error(msg.message || 'The sender stopped the transfer'));
+      break;
+
     case 'offer':
       if (inbound?.state === 'failed') break;
+      setText('receive-status', 'Connecting to the sender…');
       await inbound?.handle(msg);
       break;
 

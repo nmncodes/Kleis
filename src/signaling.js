@@ -16,7 +16,7 @@ import { send, isOnline } from './rooms.js';
  *     { type: "offer" | "answer" | "ice-candidate", peer, … }   → forwarded to the peer
  *     { type: "transfer-start", peer, fileSize, fileCount }
  *     { type: "transfer-complete", peer, chunks, durationMs, speedBps, fileCount, totalBytes }
- *     { type: "transfer-failed", peer }
+ *     { type: "transfer-failed", peer, message? }     → logged, and passed on to the receiver
  *
  *   Server → Client:
  *     { type: "room-created", code, token, hasPassword, multi }
@@ -28,6 +28,7 @@ import { send, isOnline } from './rooms.js';
  *     { type: "peer-resumed", peer }
  *     { type: "peer-gone", peer, reason }            → won't come back
  *     { type: "offer" | "answer" | "ice-candidate", peer, … }
+ *     { type: "transfer-failed", message? }         → the sender gave up
  *     { type: "error", message }
  *     { type: "room-expired" }
  */
@@ -174,6 +175,8 @@ export function createSignaling(httpServer, rooms, db) {
         }
 
         case 'transfer-failed': {
+          // The two browsers may never have connected, so this can be the only way to tell them.
+          if (target) send(target.ws, { type: 'transfer-failed', message: String(msg.message || '').slice(0, 300) });
           const id = seat.role === 'sender' && room.transfers.get(msg.peer);
           if (!id) return;
           markFailed(id);

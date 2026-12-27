@@ -4,6 +4,7 @@ import { PeerSession, randomId } from './peer-session.js';
 import { TransferState, FAREWELL_MS } from './transfer-state.js';
 
 const CONNECT_TIMEOUT_MS = 30_000;
+const BLOCKED = 'One of the two networks blocks direct connections. Put both devices on the same Wi-Fi or hotspot and try again.';
 
 /** Sends a batch of files to one receiver, across as many reconnects as it takes. */
 export class Outbound extends TransferState {
@@ -37,7 +38,8 @@ export class Outbound extends TransferState {
   }
 
   cancel() {
-    this.fail(new TransferStoppedError('You cancelled the transfer'));
+    this.fail(Object.assign(new TransferStoppedError('You cancelled the transfer'),
+      { receiverMessage: 'The sender cancelled the transfer' }));
   }
 
   fail(err) {
@@ -46,7 +48,7 @@ export class Outbound extends TransferState {
     this.#abort?.abort(err);
     this.session?.close({ afterMs: FAREWELL_MS });
     this.session = null;
-    this.send({ type: 'transfer-failed' });
+    this.send({ type: 'transfer-failed', message: err.receiverMessage });
     this.end('failed');
   }
 
@@ -109,15 +111,14 @@ export class Outbound extends TransferState {
       session.close();
       this.session = null;
       this.bytes = this.total;
-      this.complete();
-      this.send({
+      this.complete(() => this.send({
         type: 'transfer-complete',
         chunks: 0,
         durationMs: this.durationMs,
         speedBps: Math.round((this.total / this.durationMs) * 1000),
         fileCount: files.length,
         totalBytes: this.total,
-      });
+      }));
     } catch (err) {
       if (this.session !== session) return; // replaced by a newer attempt, or already over
       if (!(err instanceof ConnectionLostError)) {
@@ -127,7 +128,9 @@ export class Outbound extends TransferState {
         this.dropped();
         this.onChange();
       } else {
-        this.fail(new Error('Could not connect to the receiver. One of the networks may be blocking direct connections; try the same Wi-Fi.'));
+        this.fail(Object.assign(
+          new Error(`Could not connect to the receiver. ${BLOCKED} The receiver can then reopen the link while this page stays open.`),
+          { receiverMessage: `Could not connect to the sender. ${BLOCKED} Then press “Start again” and join once more.` }));
       }
     } finally {
       clearTimeout(timer);
