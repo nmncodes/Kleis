@@ -6,9 +6,10 @@ import { FAREWELL_MS } from './transfer-state.js';
 import { acceptDrops } from './drop.js';
 import { generateQR } from './qr.js';
 import { keepAwake } from './wake.js';
+import { startCat } from './cat.js';
 import {
   showView, currentView, setText, setHidden, showMessage, showProgress, describeSpeed, showRoute,
-  showList, showDownloads, formatSize, formatDuration, countFiles,
+  ask, stopAsking, showList, showDownloads, formatSize, formatDuration, countFiles,
 } from './ui.js';
 
 /** Parallel connections per receiver — see transfer.js for why this is faster. */
@@ -61,7 +62,7 @@ function connect() {
     clearTimeout(pongTimer);
     pongTimer = null;
     handleMessage(JSON.parse(e.data)).catch((err) => console.error('[signal]', err))
-      .finally(updateWakeLock);
+      .finally(busyChanged);
   };
 }
 
@@ -107,11 +108,13 @@ async function handleMessage(msg) {
   switch (msg.type) {
     case 'room-created':
       room = { code: msg.code, token: msg.token, role: 'sender', multi: msg.multi };
+      catchBackButton();
       showRoom(msg.hasPassword);
       break;
 
     case 'room-joined':
       room = { code: msg.code, token: msg.token, role: 'receiver' };
+      catchBackButton();
       newInbound();
       setText('receive-status', 'Waiting for the sender to pick files…');
       showView('receive-wait');
@@ -315,7 +318,7 @@ const OUTBOUND_INFO = {
 const STILL_CONNECTING = 'Still connecting… If this takes long, put both devices on the same Wi-Fi or hotspot.';
 
 function renderSending() {
-  updateWakeLock();
+  busyChanged();
   const all = [...receivers.values()].filter((r) => r.outbound);
   if (!all.length || !batch) return;
   if (all.every((r) => r.outbound.finished)) { finishSending(all); return; }
@@ -403,7 +406,8 @@ function senderGone(reason) {
 let shownState = null;
 
 function renderReceiving() {
-  updateWakeLock();
+  if (!inbound) return; // went home meanwhile
+  busyChanged();
   const { state, files } = inbound;
   const label = files.length === 1
     ? `${files[0].name} (${formatSize(inbound.total)})`
@@ -471,8 +475,10 @@ function busy() {
   return outbounds.length ? outbounds.some((o) => !o.finished) : !!room;
 }
 
-// A phone that locks its screen suspends the page, and the transfer with it.
-const updateWakeLock = () => keepAwake(busy());
+function busyChanged() {
+  keepAwake(busy()); // a phone that locks its screen suspends the page, and the transfer with it
+  if (!busy()) stopAsking(); // nothing left to lose
+}
 
 function togglePause() {
   const active = transfers().filter((t) => t.state === 'active');
@@ -480,12 +486,60 @@ function togglePause() {
   active.forEach((t) => t.setPaused(paused));
 }
 
-function cancelTransfer() {
-  if (!confirm('Stop this transfer? What was sent so far will be discarded.')) return;
+async function cancelTransfer() {
+  const sure = await ask({
+    title: 'Stop this transfer?',
+    text: 'It stops for both of you, and what was sent so far is discarded.',
+    yes: 'Stop it',
+    no: 'Keep going',
+  });
+  if (!sure) return;
   if (room) room.closing = true;
   transfers().forEach((t) => t.cancel());
   if (room?.role === 'sender') leaveRoomSoon('cancelled');
 }
+
+/** Back to the first screen, but never by accident. */
+async function goHome() {
+  if (busy() && !await ask(leaveQuestion())) return;
+  transfers().forEach((t) => t.cancel());
+  startOver();
+}
+
+function leaveQuestion() {
+  const running = transfers().filter((t) => t.started && !t.finished);
+  if (running.length) {
+    const bytes = running.reduce((sum, t) => sum + t.bytes, 0);
+    const total = running.reduce((sum, t) => sum + t.total, 0);
+    return {
+      title: 'Leave and stop the transfer?',
+      text: `It's ${total ? Math.floor((bytes / total) * 100) : 0}% done. If you leave, it stops for everyone and starts again from zero next time.`,
+      yes: 'Leave anyway',
+      no: 'Stay',
+    };
+  }
+  return {
+    title: 'Leave this room?',
+    text: inbound ? 'You will need to join again to get the files.' : `The code ${room?.code ?? ''} and its link will stop working.`,
+    yes: 'Leave',
+    no: 'Stay',
+  };
+}
+
+/**
+ * Every screen lives at the same address, so the Back button would leave the
+ * site. Give it an extra step to undo, which we turn into "go home".
+ */
+let hashInRoom = '';
+function catchBackButton() {
+  hashInRoom = location.hash;
+  if (!history.state?.inRoom) history.pushState({ inRoom: true }, '');
+}
+window.addEventListener('popstate', () => {
+  if (currentView() === 'pick' || history.state?.inRoom || location.hash !== hashInRoom) return;
+  if (busy()) history.pushState({ inRoom: true }, ''); // so the next Back is caught too
+  goHome();
+});
 
 function startOver() {
   leaveRoom();
@@ -495,7 +549,7 @@ function startOver() {
   inbound = null;
   shownState = null;
   receivers.clear();
-  updateWakeLock();
+  busyChanged();
   receiverCount = 0;
   $('join-code').value = '';
   $('file-input').value = '';
@@ -520,13 +574,13 @@ setInterval(() => { if (room) send({ type: 'ping' }); }, PING_MS);
 // Closing or reloading the page can't be resumed, so don't keep the other side waiting.
 window.addEventListener('pagehide', (e) => { if (!e.persisted) leaveRoom(); });
 window.addEventListener('beforeunload', (e) => {
-  if (transfers().some((t) => t.started && !t.finished)) e.preventDefault();
+  if (busy()) e.preventDefault();
 });
 window.addEventListener('online', checkConnection);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   if (room) checkConnection();
-  updateWakeLock();
+  busyChanged();
 });
 
 function openInvite() {
@@ -554,6 +608,14 @@ $('btn-decline').addEventListener('click', () => inbound?.decline());
 $('btn-pause').addEventListener('click', togglePause);
 $('btn-cancel').addEventListener('click', cancelTransfer);
 $('btn-new').addEventListener('click', startOver);
+for (const id of ['btn-home', 'logo']) {
+  $(id).addEventListener('click', (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return; // a new tab is fine
+    e.preventDefault();
+    if (currentView() !== 'pick' || document.body.classList.contains('invited')) goHome();
+  });
+}
+startCat($('cat'), $('cat-text'));
 
 acceptDrops({
   enabled: () => !batch && !document.body.classList.contains('invited') && ['pick', 'send-wait', 'send-file'].includes(currentView()),

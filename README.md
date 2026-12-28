@@ -18,6 +18,7 @@ The signaling server only relays the ~2 KB WebRTC handshake (SDP offers + ICE ca
 - Retries a failed first connection, and keeps the screen on while a transfer runs
 - Several receivers per room, including late joiners
 - Current speed, time left, and whether the connection is direct or relayed
+- A cat to watch, or play with, during a transfer; and a question before anyone leaves one by accident
 - Drag and drop, optional room password, installable as an app
 
 "Save to folder" needs the File System Access API (Chrome and Edge on a computer).
@@ -89,6 +90,7 @@ Console, set `GOOGLE_SITE_VERIFICATION` to the `content` value of its HTML tag.
 │       ├── drop.js      # Drag and drop
 │       ├── meter.js     # Speed and time left
 │       ├── wake.js      # Keeps the screen on
+│       ├── cat.js       # The napping cat and its game
 │       ├── ui.js        # DOM helpers + formatters
 │       └── qr.js        # QR code for room URL
 ├── data/                # SQLite DB (auto-created)

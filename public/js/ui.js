@@ -24,6 +24,32 @@ export function showMessage(title, text) {
   showView('error');
 }
 
+/* ── "Are you sure?" ──────────────────────────────────────── */
+/**
+ * Resolves to true only if they press `yes`. Unlike confirm(), this doesn't
+ * freeze the page, so a running transfer carries on meanwhile.
+ */
+export function ask({ title, text, yes, no }) {
+  const dialog = $('ask');
+  if (dialog.open) return Promise.resolve(false); // already asking
+  setText('ask-title', title);
+  setText('ask-text', text);
+  setText('ask-yes', yes);
+  setText('ask-no', no);
+  dialog.returnValue = '';
+  $('ask-yes').onclick = () => dialog.close('yes');
+  $('ask-no').onclick = () => dialog.close();
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'yes'), { once: true });
+  });
+}
+
+/** The question no longer matters; counts as a no. */
+export function stopAsking() {
+  if ($('ask').open) $('ask').close();
+}
+
 /* ── Transfer view ────────────────────────────────────────── */
 export function showProgress({ info, bytes, total, status, paused, canPause }) {
   const pct = total ? Math.floor((bytes / total) * 100) : 0;

@@ -40,8 +40,10 @@
 </head>
 <body>
 
+  <a id="btn-home" class="btn btn-alt" href="/">← Home</a>
+
   <header>
-    <h1>Kleis</h1>
+    <h1><a id="logo" href="/">Kleis</a></h1>
     <p class="tagline">send large files browser to browser — free, encrypted, no sign-up</p>
   </header>
 
@@ -192,6 +194,8 @@
           <button id="btn-pause" class="btn btn-alt" disabled>Pause</button>
           <button id="btn-cancel" class="btn btn-alt">Cancel</button>
         </div>
+        <canvas id="cat" class="cat" tabindex="0" role="button" aria-label="Cat game: jump over the yarn"></canvas>
+        <p id="cat-text" class="sub"></p>
       </div>
     </section>
 
@@ -216,6 +220,15 @@
     </section>
 
   </main>
+
+  <dialog id="ask" aria-labelledby="ask-title">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div class="btn-row">
+      <button id="ask-no" class="btn" autofocus></button>
+      <button id="ask-yes" class="btn btn-alt"></button>
+    </div>
+  </dialog>
 
   <footer>
     <a href="/admin" rel="nofollow">admin</a>
