@@ -14,7 +14,8 @@ The signaling server only relays the ~2 KB WebRTC handshake (SDP offers + ICE ca
 
 - Pause, resume and cancel from either side; automatic recovery from dropped connections
 - Accept / decline, with files saved as downloads or straight into a folder
-- Folders keep their structure (as a `.zip`, or real folders with "Save to folder")
+- Folders keep their structure (as a `.zip`, or real folders with "Save to folder"); more than 10 files also arrive as a `.zip`
+- Retries a failed first connection, and keeps the screen on while a transfer runs
 - Several receivers per room, including late joiners
 - Current speed, time left, and whether the connection is direct or relayed
 - Drag and drop, optional room password, installable as an app
@@ -87,6 +88,7 @@ Console, set `GOOGLE_SITE_VERIFICATION` to the `content` value of its HTML tag.
 │       ├── zip.js       # Streaming .zip writer
 │       ├── drop.js      # Drag and drop
 │       ├── meter.js     # Speed and time left
+│       ├── wake.js      # Keeps the screen on
 │       ├── ui.js        # DOM helpers + formatters
 │       └── qr.js        # QR code for room URL
 ├── data/                # SQLite DB (auto-created)

@@ -99,7 +99,7 @@
         </details>
         <details>
           <summary>Can I send a folder, or send to several people?</summary>
-          <p>Both. Folders keep their structure: the receiver saves them to a folder of their choice or gets a .zip. To send to several people, tick “Allow several people to receive” when you create the room. Your upload speed is shared between them.</p>
+          <p>Both. Folders keep their structure: the receiver saves them to a folder of their choice or gets a .zip. More than 10 files also arrive as a .zip. To send to several people, tick “Allow several people to receive” when you create the room. Your upload speed is shared between them.</p>
         </details>
         <details>
           <summary>What if the connection drops?</summary>
@@ -176,7 +176,7 @@
     <section id="transfer" class="view">
       <div class="card center">
         <h2>Transferring</h2>
-        <span class="badge">AES-256</span>
+        <span class="badge">Encrypted</span>
         <p id="transfer-info"></p>
         <div id="peer-list" class="file-list" hidden></div>
         <div id="file-list" class="file-list" hidden></div>
@@ -201,6 +201,7 @@
         <h2>Done</h2>
         <p id="done-message"></p>
         <p id="done-hint"></p>
+        <div id="saved-list" class="file-list" hidden></div>
         <button id="btn-new" class="btn">New transfer</button>
       </div>
     </section>

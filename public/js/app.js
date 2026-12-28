@@ -5,9 +5,10 @@ import { canSaveToFolder } from './storage.js';
 import { FAREWELL_MS } from './transfer-state.js';
 import { acceptDrops } from './drop.js';
 import { generateQR } from './qr.js';
+import { keepAwake } from './wake.js';
 import {
   showView, currentView, setText, setHidden, showMessage, showProgress, describeSpeed, showRoute,
-  showList, formatSize, formatDuration, countFiles,
+  showList, showDownloads, formatSize, formatDuration, countFiles,
 } from './ui.js';
 
 /** Parallel connections per receiver — see transfer.js for why this is faster. */
@@ -15,11 +16,13 @@ const LANES = 8;
 const LANES_MULTI = 4; // several receivers already mean several connections
 const PING_MS = 60_000;
 const RECONNECT_MS = 2_000;
+const PONG_TIMEOUT_MS = 4_000;
 const ICE_REFRESH_MS = 60 * 60 * 1000; // relay credentials expire
 
 /* ── State ────────────────────────────────────────────────── */
 let ws = null;
 let reconnectTimer = null;
+let pongTimer = null;
 let pendingRequest = null; // a create or join made before the socket was open
 let room = null;     // { code, token, role: 'sender' | 'receiver', multi, closing }
 let errorBox = 'join-error'; // where to show the server's answer to our last request
@@ -54,8 +57,20 @@ function connect() {
     if (ws === socket) reconnectSoon();
   };
   socket.onmessage = (e) => {
-    if (ws === socket) handleMessage(JSON.parse(e.data)).catch((err) => console.error('[signal]', err));
+    if (ws !== socket) return;
+    clearTimeout(pongTimer);
+    pongTimer = null;
+    handleMessage(JSON.parse(e.data)).catch((err) => console.error('[signal]', err))
+      .finally(updateWakeLock);
   };
+}
+
+/** After sleeping or changing networks: is the server still there? If not, reconnect now. */
+function checkConnection() {
+  if (ws?.readyState === WebSocket.CONNECTING) return;
+  if (ws?.readyState !== WebSocket.OPEN) { connect(); return; }
+  send({ type: 'ping' });
+  pongTimer ??= setTimeout(() => { pongTimer = null; connect(); }, PONG_TIMEOUT_MS);
 }
 
 /** Also used when a peer connection drops: after a network change the socket may be silently dead. */
@@ -233,6 +248,7 @@ function setReceiverOnline(id, online) {
   receiver.online = online;
   if (!batch) showSenderWaiting();
   else if (online) sendTo(id);
+  else receiver.outbound?.peerOffline();
 }
 
 function removeReceiver(id, reason) {
@@ -291,13 +307,15 @@ function sendTo(id) {
 }
 
 const OUTBOUND_INFO = {
-  waiting: 'Connecting…',
+  waiting: 'The receiver is offline. Sending starts when they are back…',
   connecting: 'Connecting…',
   offered: 'Waiting for the receiver to accept…',
   reconnecting: 'Connection lost — reconnecting, progress is saved…',
 };
+const STILL_CONNECTING = 'Still connecting… If this takes long, put both devices on the same Wi-Fi or hotspot.';
 
 function renderSending() {
+  updateWakeLock();
   const all = [...receivers.values()].filter((r) => r.outbound);
   if (!all.length || !batch) return;
   if (all.every((r) => r.outbound.finished)) { finishSending(all); return; }
@@ -309,7 +327,8 @@ function renderSending() {
   if (!room?.multi && all.length === 1) {
     const { outbound } = all[0];
     showProgress({
-      info: OUTBOUND_INFO[outbound.state] || `Sending ${label}`,
+      info: (outbound.state === 'connecting' && outbound.attempts > 1 && STILL_CONNECTING)
+        || OUTBOUND_INFO[outbound.state] || `Sending ${label}`,
       bytes: outbound.bytes,
       total: outbound.total,
       status: describeSpeed(outbound),
@@ -337,7 +356,7 @@ function renderSending() {
     name,
     detail: o.state === 'active'
       ? `${Math.floor((o.bytes / (o.total || 1)) * 100)}% ${describeSpeed(o)}`.trim()
-      : { done: '', failed: o.error?.message, offered: 'waiting to accept', reconnecting: 'reconnecting' }[o.state] ?? 'connecting',
+      : { done: '', failed: o.error?.message, offered: 'waiting to accept', reconnecting: 'reconnecting', waiting: 'offline' }[o.state] ?? 'connecting',
     status: o.state === 'done' || o.state === 'failed' ? o.state : '',
   })));
 }
@@ -355,6 +374,7 @@ function finishSending(all) {
     : `Sent ${label} to ${done.length} of ${all.length} receivers`);
   setText('done-hint', room?.multi && !room.closing ? `Others can still join with ${room.code} while this page is open.` : '');
   setText('btn-new', 'New transfer');
+  showDownloads('saved-list', []);
   showView('done');
   // A single-receiver room has done its job; don't let the link be used again.
   if (!room?.multi && !room?.closing) leaveRoom();
@@ -383,6 +403,7 @@ function senderGone(reason) {
 let shownState = null;
 
 function renderReceiving() {
+  updateWakeLock();
   const { state, files } = inbound;
   const label = files.length === 1
     ? `${files[0].name} (${formatSize(inbound.total)})`
@@ -397,7 +418,9 @@ function renderReceiving() {
       showView('offer');
     } else if (state === 'done') {
       setText('done-message', `Received ${label} in ${formatDuration(inbound.durationMs)}`);
-      setText('done-hint', '');
+      const { downloads } = inbound;
+      setText('done-hint', downloads.length ? `Check your downloads. If something is missing, save it here before closing this page:` : '');
+      showDownloads('saved-list', downloads);
       setText('btn-new', 'Send your own files');
       showView('done');
     } else if (state === 'failed') {
@@ -441,6 +464,16 @@ function transfers() {
   return [...receivers.values()].map((r) => r.outbound).filter((o) => o && !o.finished);
 }
 
+/** Something would be lost if this page went to sleep or closed. */
+function busy() {
+  if (inbound) return !inbound.finished;
+  const outbounds = [...receivers.values()].map((r) => r.outbound).filter(Boolean);
+  return outbounds.length ? outbounds.some((o) => !o.finished) : !!room;
+}
+
+// A phone that locks its screen suspends the page, and the transfer with it.
+const updateWakeLock = () => keepAwake(busy());
+
 function togglePause() {
   const active = transfers().filter((t) => t.state === 'active');
   const paused = !active.every((t) => t.paused);
@@ -456,10 +489,13 @@ function cancelTransfer() {
 
 function startOver() {
   leaveRoom();
+  inbound?.downloads.forEach(({ url }) => URL.revokeObjectURL(url));
+  showDownloads('saved-list', []);
   batch = null;
   inbound = null;
   shownState = null;
   receivers.clear();
+  updateWakeLock();
   receiverCount = 0;
   $('join-code').value = '';
   $('file-input').value = '';
@@ -483,12 +519,28 @@ setInterval(loadIceServers, ICE_REFRESH_MS);
 setInterval(() => { if (room) send({ type: 'ping' }); }, PING_MS);
 // Closing or reloading the page can't be resumed, so don't keep the other side waiting.
 window.addEventListener('pagehide', (e) => { if (!e.persisted) leaveRoom(); });
+window.addEventListener('beforeunload', (e) => {
+  if (transfers().some((t) => t.started && !t.finished)) e.preventDefault();
+});
+window.addEventListener('online', checkConnection);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (room) checkConnection();
+  updateWakeLock();
+});
 
-const invite = location.hash.slice(1);
-if (invite) {
+function openInvite() {
+  const invite = location.hash.slice(1);
+  if (!invite) return;
   $('join-code').value = invite;
   document.body.classList.add('invited');
 }
+openInvite();
+// Another link pasted into this tab doesn't reload the page.
+window.addEventListener('hashchange', () => {
+  if (currentView() === 'pick') openInvite();
+  else if (location.hash.length > 1 && !busy()) location.reload();
+});
 
 $('btn-send').addEventListener('click', createRoom);
 $('btn-join').addEventListener('click', joinRoom);

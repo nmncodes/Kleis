@@ -226,6 +226,7 @@ input::placeholder { color: var(--text-dim); opacity: 0.5; }
 .file-status.sending { color: var(--accent); }
 .file-status.done { color: #6b6; }
 .file-status.failed { color: #e55; }
+.file-save { color: var(--accent); }
 
 /* ── Spinner ──────────────────────────────────────────────── */
 .spinner {

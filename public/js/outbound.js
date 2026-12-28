@@ -1,9 +1,12 @@
 import { sendFiles, ConnectionLostError, TransferStoppedError } from './transfer.js';
 import { generateKey } from './crypto.js';
+import { loadIceServers } from './rtc.js';
 import { PeerSession, randomId } from './peer-session.js';
 import { TransferState, FAREWELL_MS } from './transfer-state.js';
 
-const CONNECT_TIMEOUT_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 20_000;
+/** A first attempt can fail for passing reasons: a phone waking up or changing networks. */
+const MAX_ATTEMPTS = 3;
 const BLOCKED = 'One of the two networks blocks direct connections. Put both devices on the same Wi-Fi or hotspot and try again.';
 
 /** Sends a batch of files to one receiver, across as many reconnects as it takes. */
@@ -12,6 +15,7 @@ export class Outbound extends TransferState {
   #key = null;
   #abort = null;
   #everConnected = false;
+  attempts = 0; // at connecting for the first time
 
   /**
    * batch:   { files, paths, total }
@@ -34,7 +38,16 @@ export class Outbound extends TransferState {
 
   /** The receiver can be reached (again). Does nothing if the connection never broke. */
   peerOnline() {
-    if (['waiting', 'connecting', 'reconnecting'].includes(this.state)) this.#connect();
+    if (['waiting', 'connecting', 'reconnecting'].includes(this.state)) this.#connect().catch((err) => this.fail(err));
+  }
+
+  /** The server lost sight of the receiver. Until they're back, connecting is pointless. */
+  peerOffline() {
+    if (this.state !== 'connecting') return;
+    this.session?.close();
+    this.session = null;
+    this.attempts = 0;
+    this.setState('waiting');
   }
 
   cancel() {
@@ -58,7 +71,11 @@ export class Outbound extends TransferState {
     const abort = new AbortController();
     this.session = session;
     this.#abort = abort;
-    if (this.state !== 'reconnecting') this.setState('connecting');
+    if (this.state !== 'reconnecting') {
+      this.attempts++;
+      this.setState('connecting');
+      if (this.attempts > 1) await loadIceServers();
+    }
     this.#key ??= await generateKey();
     if (this.session !== session) return;
 
@@ -127,6 +144,10 @@ export class Outbound extends TransferState {
         this.state = 'reconnecting';
         this.dropped();
         this.onChange();
+      } else if (this.attempts < MAX_ATTEMPTS) {
+        session.close();
+        this.session = null;
+        this.onDropped(); // finds the receiver again, which calls peerOnline()
       } else {
         this.fail(Object.assign(
           new Error(`Could not connect to the receiver. ${BLOCKED} The receiver can then reopen the link while this page stays open.`),

@@ -1,17 +1,21 @@
 /**
  * Where received files end up. openStorage() returns
- *   { open(fileIndex) → sink, finish() → Promise }
+ *   { open(fileIndex) → sink, finish() → Promise, downloads? }
  * and a sink is { write(offset, data), close(), abort() }; writes may come in any order.
  *
  *   - a folder the user picked: files are written straight to disk, folders kept
  *   - a single big file: straight to disk through a save dialog
- *   - otherwise: collected as Blobs and downloaded; folders arrive as one .zip
+ *   - otherwise: collected as Blobs and downloaded; folders and long lists arrive as one .zip
+ *
+ * Browsers may block or drop downloads a page starts by itself, without telling it.
+ * So `downloads` ([{ name, size, url }]) lets the user save each one again by hand.
  */
 
 import { buildZip } from './zip.js';
 
 const BLOCK_SIZE      = 4 * 1024 * 1024;   // chunks never cross these boundaries (see transfer.js)
 const PICKER_MIN_SIZE = 100 * 1024 * 1024;
+const MAX_DOWNLOADS   = 10;                // Chrome silently drops any more started at once
 
 export const canSaveToFolder = () => typeof window.showDirectoryPicker === 'function';
 
@@ -102,18 +106,25 @@ async function exists(dir, name) {
 // ── Downloads ──────────────────────────────────────────────────
 
 function downloadStorage(files, paths) {
-  const asZip = paths.some((p) => p.length > 1);
+  const asZip = files.length > MAX_DOWNLOADS || paths.some((p) => p.length > 1);
   const blobs = [];
+  const downloads = [];
+  const save = (blob, name) => {
+    const url = URL.createObjectURL(blob);
+    downloads.push({ name, size: blob.size, url });
+    download(url, name);
+  };
   return {
+    downloads,
     open: (index) => blobSink(files[index].size, (blob) => {
       if (asZip) blobs[index] = blob;
-      else download(blob, paths[index][0]);
+      else save(blob, paths[index][0]);
     }),
     async finish() {
       if (!asZip) return;
       const zip = await buildZip(blobs.map((blob, i) => ({ path: paths[i].join('/'), blob })));
       const tops = new Set(paths.map((p) => p[0]));
-      download(zip, `${tops.size === 1 ? paths[0][0] : 'files'}.zip`);
+      save(zip, `${tops.size === 1 ? paths[0][0] : 'files'}.zip`);
     },
   };
 }
@@ -151,15 +162,14 @@ function blobSink(size, onDone) {
   };
 }
 
-function download(blob, name) {
-  const url = URL.createObjectURL(blob);
+/** The URL stays valid until the page releases it: big files take a while to copy out. */
+function download(url, name) {
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
   document.body.appendChild(a);
   a.click();
-  // Multi-GB blobs take a while to copy out; revoking early can cut the download short.
-  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 60_000);
+  a.remove();
 }
 
 // ── Paths ──────────────────────────────────────────────────────

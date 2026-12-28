@@ -1,6 +1,9 @@
 import { WebSocketServer } from 'ws';
 import { send, isOnline } from './rooms.js';
 
+/** A phone that sleeps or changes networks leaves a socket that only looks alive. */
+const HEARTBEAT_MS = 25_000;
+
 /**
  * WebSocket signaling server.
  *
@@ -12,7 +15,7 @@ import { send, isOnline } from './rooms.js';
  *     { type: "join", code, password? }              → join an existing room
  *     { type: "resume", code, token }                → reclaim our seat after a dropped connection
  *     { type: "leave", reason? }                     → leave for good; ends the room if we're the sender
- *     { type: "ping" }                               → keep the room (and host) alive
+ *     { type: "ping" }                               → keep the room (and host) alive; answered with "pong"
  *     { type: "offer" | "answer" | "ice-candidate", peer, … }   → forwarded to the peer
  *     { type: "transfer-start", peer, fileSize, fileCount }
  *     { type: "transfer-complete", peer, chunks, durationMs, speedBps, fileCount, totalBytes }
@@ -31,6 +34,7 @@ import { send, isOnline } from './rooms.js';
  *     { type: "transfer-failed", message? }         → the sender gave up
  *     { type: "error", message }
  *     { type: "room-expired" }
+ *     { type: "pong" }
  */
 export function createSignaling(httpServer, rooms, db) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
@@ -56,12 +60,23 @@ export function createSignaling(httpServer, rooms, db) {
     try { failTransfer.run(id); } catch { /* the log is not essential */ }
   };
 
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.isAlive === false) { ws.terminate(); continue; }
+      ws.isAlive = false;
+      ws.ping();
+    }
+  }, HEARTBEAT_MS);
+  wss.on('close', () => clearInterval(heartbeat));
+
   rooms.onDestroy = (room) => room.transfers.forEach(markFailed);
 
   wss.on('connection', (ws, req) => {
     const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim()
              || req.socket.remoteAddress
              || 'unknown';
+
+    ws.on('pong', () => { ws.isAlive = true; });
 
     let room = null;
     let seat = null;
@@ -140,6 +155,7 @@ export function createSignaling(httpServer, rooms, db) {
         }
 
         case 'ping': // rooms.get() above already refreshed lastActivity
+          send(ws, { type: 'pong' });
           break;
 
         // ── WebRTC signaling relay ───────────────────────────────

@@ -79,8 +79,24 @@ export function showList(id, rows) {
   };
 }
 
-function cell(className, text) {
-  const el = document.createElement('span');
+/** Links to save received files again. downloads: [{ name, size, url }] */
+export function showDownloads(id, downloads) {
+  const container = $(id);
+  container.replaceChildren(...downloads.map(({ name, size, url }) => {
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    const link = cell('file-save', 'Save', 'a');
+    link.href = url;
+    link.download = name;
+    link.title = `Save ${name}`;
+    row.append(cell('file-name', name), cell('file-size', formatSize(size)), link);
+    return row;
+  }));
+  container.hidden = downloads.length === 0;
+}
+
+function cell(className, text, tag = 'span') {
+  const el = document.createElement(tag);
   el.className = className;
   el.textContent = text;
   el.title = text;

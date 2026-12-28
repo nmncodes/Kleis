@@ -9,14 +9,15 @@
  *
  *   Sender → receiver
  *     { type: "files", files: [{ name, path, size }] }   — repeated for long lists
- *     { type: "start", transferId, key: JWK }
+ *     { type: "start", transferId, key: JWK | null }
  *     { type: "error", message }
  *     { type: "pause", paused }         — the current state, whenever it changes
  *     { type: "cancel" }
  *   Receiver → sender
  *     { type: "declined" }
  *     { type: "have", files: [[fileIndex, [[start, end], …]], …] }   — only when resuming
- *     { type: "ready", bytes }          — destinations are open, send what's missing
+ *     { type: "ready", bytes, plain }   — destinations are open, send what's missing;
+ *                                         plain: no Web Crypto here, see crypto.js
  *     { type: "ack", bytes }            — total bytes stored so far
  *     { type: "file-done", fileIndex }
  *     { type: "complete" }
@@ -32,7 +33,7 @@
  *   [uint32 fileIndex][float64 offset][12-byte IV][AES-GCM ciphertext]
  */
 
-import { exportKey, importKey, encryptChunk, decryptChunk, FRAME_OVERHEAD } from './crypto.js';
+import { canEncrypt, exportKey, importKey, encryptChunk, decryptChunk, FRAME_OVERHEAD } from './crypto.js';
 
 const HEADER_SIZE      = 12;
 const CHUNK_SIZE       = 64 * 1024;
@@ -76,8 +77,9 @@ export class TransferStoppedError extends Error {}
  *   onProgress(bytes)       — total bytes confirmed by the receiver
  */
 export function sendFiles(files, channels, opts = {}) {
-  const { transferId, key, maxMessageSize, signal, onOffered, onPause, onStart, onFileStart, onFileComplete, onProgress } = opts;
+  const { transferId, maxMessageSize, signal, onOffered, onPause, onStart, onFileStart, onFileComplete, onProgress } = opts;
   const ctrl = channels[0];
+  let { key } = opts;
 
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -128,11 +130,20 @@ export function sendFiles(files, channels, opts = {}) {
         if (!chunk) return;
         allocated += chunk.length;
 
-        const block = await chunk.block;
+        const block = await chunk.block.catch((err) => {
+          console.error('[read]', err);
+          throw new Error(`Could not read “${files[chunk.fileIndex].name}”. It may have been moved, changed or deleted.`);
+        });
         const plain = new Uint8Array(block, chunk.offset % BLOCK_SIZE, chunk.length);
         const message = await encryptChunk(key, makeHeader(chunk.fileIndex, chunk.offset), plain);
         if (finished) return;
-        channel.send(message);
+        try {
+          channel.send(message);
+        } catch (err) {
+          // A channel can be closed before its "close" event has reached us.
+          if (channel.readyState === 'open' && err.name !== 'InvalidStateError') throw err;
+          throw new ConnectionLostError('Connection to receiver lost');
+        }
       }
     }
 
@@ -178,6 +189,7 @@ export function sendFiles(files, channels, opts = {}) {
         }
       } else if (msg.type === 'ready') {
         acked = msg.bytes;
+        if (msg.plain) key = null;
         onStart?.(acked, setPaused);
         setPaused(paused);
         startLanes();
@@ -197,7 +209,7 @@ export function sendFiles(files, channels, opts = {}) {
         for (let i = 0; i < list.length; i += FILES_PER_MSG) {
           sendJson(ctrl, { type: 'files', files: list.slice(i, i + FILES_PER_MSG) });
         }
-        sendJson(ctrl, { type: 'start', transferId, key: await exportKey(key) });
+        sendJson(ctrl, { type: 'start', transferId, key: key && await exportKey(key) });
         onOffered?.();
       } catch (err) { fail(err); }
     }, { once: true });
@@ -280,6 +292,7 @@ export function createReceiver(opts = {}) {
 
   function fail(err, { byPeer = false } = {}) {
     if (failed || completed) return;
+    if (err.name === 'QuotaExceededError') err = new Error('Not enough free space on the receiving device');
     failed = true;
     for (const f of files) if (!f.done) f.sink?.abort();
     if (!byPeer) {
@@ -300,7 +313,7 @@ export function createReceiver(opts = {}) {
       total = files.reduce((sum, f) => sum + f.size, 0);
       accepted = (async () => {
         if (!files.every((f) => Number.isSafeInteger(f.size) && f.size >= 0)) throw new Error('Invalid file list');
-        key = await importKey(msg.key);
+        key = msg.key && canEncrypt() ? await importKey(msg.key) : null;
         storage = await onOffer(files);
         if (!storage || failed) return false;
         files.forEach((f, i) => { f.sink = storage.open(i); });
@@ -318,7 +331,7 @@ export function createReceiver(opts = {}) {
     }
     if (!completed) onStart?.(files, stored);
     // The sender holds all data until this, so nothing can arrive before the sinks exist.
-    tell({ type: 'ready', bytes: stored });
+    tell({ type: 'ready', bytes: stored, plain: !key });
 
     files.forEach((f, i) => { if (f.done) tell({ type: 'file-done', fileIndex: i }); });
     if (completed) { tell({ type: 'complete' }); return; }
@@ -333,7 +346,7 @@ export function createReceiver(opts = {}) {
     const fileIndex = header.getUint32(0);
     const offset = header.getFloat64(4);
     const file = files[fileIndex];
-    const end = offset + message.byteLength - HEADER_SIZE - FRAME_OVERHEAD;
+    const end = offset + message.byteLength - HEADER_SIZE - (key ? FRAME_OVERHEAD : 0);
     if (!file || !(offset >= 0) || end > file.size || !addRange(file.ranges, offset, end)) {
       throw new Error('Invalid chunk');
     }

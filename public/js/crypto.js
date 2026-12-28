@@ -11,6 +11,10 @@
  *   3. Receiver imports the JWK
  *   4. Both sides use the same key for encrypt/decrypt
  *   5. Each chunk gets a unique 12-byte IV (prepended to ciphertext)
+ *
+ * Browsers offer Web Crypto only on https:// and localhost. On a plain
+ * http://192.168.x.x address there is no key (null) and chunks rely on the data
+ * channel's own DTLS encryption, which is always on.
  */
 
 const ALGO = 'AES-GCM';
@@ -21,8 +25,11 @@ const TAG_LENGTH = 16; // bytes, appended by AES-GCM
 /** Bytes encryptChunk adds on top of header and plaintext. */
 export const FRAME_OVERHEAD = IV_LENGTH + TAG_LENGTH;
 
-/** Generate a random AES-256-GCM key. */
+export const canEncrypt = () => !!globalThis.crypto?.subtle;
+
+/** Generate a random AES-256-GCM key, or null where the browser has no Web Crypto. */
 export async function generateKey() {
+  if (!canEncrypt()) return null;
   return crypto.subtle.generateKey(
     { name: ALGO, length: KEY_LENGTH },
     true, // extractable — needed to export
@@ -52,6 +59,12 @@ export async function importKey(jwk) {
  * The header is sent in the clear but authenticated, so it can't be altered.
  */
 export async function encryptChunk(key, header, plaintext) {
+  if (!key) {
+    const plain = new Uint8Array(header.byteLength + plaintext.byteLength);
+    plain.set(header, 0);
+    plain.set(plaintext, header.byteLength);
+    return plain.buffer;
+  }
   const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
   const ciphertext = await crypto.subtle.encrypt(
     { name: ALGO, iv, additionalData: header },
@@ -71,6 +84,7 @@ export async function encryptChunk(key, header, plaintext) {
  * Returns the original plaintext ArrayBuffer.
  */
 export async function decryptChunk(key, data, headerLength) {
+  if (!key) return data.slice(headerLength);
   return crypto.subtle.decrypt(
     {
       name: ALGO,

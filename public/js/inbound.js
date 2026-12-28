@@ -6,6 +6,7 @@ import { TransferState, FAREWELL_MS } from './transfer-state.js';
 /** Receives one batch of files, across as many reconnects as it takes. */
 export class Inbound extends TransferState {
   files = [];      // [{ name, path, size }]
+  downloads = [];  // what the browser was asked to download, see storage.js
   #answer = null;  // resolves the pending offer with a storage, or null to decline
   #receiver;
 
@@ -38,19 +39,20 @@ export class Inbound extends TransferState {
 
   /**
    * Accept the offered files; call this directly from a click. Returns false if
-   * the user closed the save dialog, in which case the offer still stands.
+   * the user closed the save dialog or refused access, in which case the offer still stands.
    */
   async accept(options) {
     let storage;
     try {
       storage = await openStorage(this.files, options);
     } catch (err) {
-      if (err.name === 'AbortError') return false;
+      if (err.name === 'AbortError' || err.name === 'NotAllowedError') return false;
       this.fail(err);
       return true;
     }
     if (this.state !== 'offered') return true; // the sender gave up meanwhile
     this.setState(this.session ? 'connecting' : 'reconnecting');
+    this.downloads = storage.downloads || [];
     this.#answer(storage);
     return true;
   }
